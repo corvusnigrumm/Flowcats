@@ -140,12 +140,18 @@ def format_article_topic(art: dict, source_name: str) -> dict:
         keywords = words
         
     medio_src = art.get("medio") or art.get("source_name") or source_name
+    fecha = str(art.get("fecha") or "").strip()
+    hora = str(art.get("hora") or "").strip()
+    url = str(art.get("url_original") or art.get("art_url") or "").strip()
     return {
         "t": title,
         "c": category,
         "h": score,
         "k": keywords[:3],
-        "s": medio_src
+        "s": medio_src,
+        "d": fecha,
+        "hr": hora,
+        "u": url
     }
 
 
@@ -832,8 +838,12 @@ button{font-family:inherit}
 }
 .topic-main{min-width:0}
 .topic-title{font-family:var(--serif);font-size:16.5px;font-weight:600;line-height:1.35;color:var(--paper);transition:color .2s}
+.topic-title a{color:inherit;text-decoration:none}
+.topic-title a:hover{text-decoration:underline;color:var(--spring)}
 .topic-row:hover .topic-title{color:var(--spring)}
 .topic-meta{display:flex;align-items:center;gap:11px;margin-top:9px;flex-wrap:wrap}
+.topic-time{font-family:var(--mono);font-size:9.5px;letter-spacing:0.5px;display:inline-flex;align-items:center;gap:5px;color:var(--gold);background:rgba(217,119,6,.12);border:1px solid rgba(217,119,6,.28);padding:2px 7px;border-radius:4px}
+.topic-time i{color:var(--gold);font-size:9.5px}
 .tag{font-family:var(--mono);font-size:9px;letter-spacing:1.8px;padding:3px 8px;border:1px solid rgba(255,255,255,.16);border-radius:4px;color:var(--muted)}
 .topic-src{font-family:var(--mono);font-size:9px;letter-spacing:1.8px;display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
 .topic-src::before{content:'';width:7px;height:7px;border-radius:2px}
@@ -1208,23 +1218,23 @@ const Toast = (() => {
    En producción estos temas llegan vía "topics" en /api/status.
    ============================================================ */
 const TOPICS_ET = [
-  {t:'Gobierno radicará la nueva reforma tributaria: qué cambia para los asalariados', c:'POLÍTICA',   h:96, k:['tributaria','congreso','impuestos']},
-  {t:'Selección Colombia: nómina oficial para la doble fecha de eliminatorias',        c:'DEPORTES',   h:93, k:['selección','eliminatorias','convocatoria']},
-  {t:'TRM hoy: el dólar rompe una barrera que no se veía desde 2021',                   c:'ECONOMÍA',   h:90, k:['dólar','trm','peso']},
-  {t:'Ideam activa alerta naranja por lluvias en la región Andina',                    c:'NACIÓN',     h:87, k:['ideam','lluvias','alerta']},
-  {t:'Casos de dengue se duplican: así avanza el plan de vacunación',                  c:'SALUD',      h:82, k:['dengue','vacunación','minsalud']},
-  {t:'Boom de IA generativa en universidades: el debate que divide a los rectores',    c:'TECNOLOGÍA', h:79, k:['ia','universidades','educación']},
-  {t:'Festival Estéreo Picnic confirma sus cabezas de cartel para 2027',               c:'CULTURA',    h:74, k:['estéreo picnic','conciertos','bogotá']},
-  {t:'Movilidad en Bogotá: así operarán los cierres por las obras de la Caracas',      c:'BOGOTÁ',     h:71, k:['movilidad','caracas','transmilenio']},
+  {t:'Gobierno radicará la nueva reforma tributaria: qué cambia para los asalariados', c:'POLÍTICA',   h:96, k:['tributaria','congreso','impuestos'], d:'2026-11-04', hr:'7:50 AM'},
+  {t:'Selección Colombia: nómina oficial para la doble fecha de eliminatorias',        c:'DEPORTES',   h:93, k:['selección','eliminatorias','convocatoria'], d:'2026-11-04', hr:'7:42 AM'},
+  {t:'TRM hoy: el dólar rompe una barrera que no se veía desde 2021',                   c:'ECONOMÍA',   h:90, k:['dólar','trm','peso'], d:'2026-11-04', hr:'6:20 AM'},
+  {t:'Ideam activa alerta naranja por lluvias en la región Andina',                    c:'NACIÓN',     h:87, k:['ideam','lluvias','alerta'], d:'2026-11-04', hr:'6:10 AM'},
+  {t:'Casos de dengue se duplican: así avanza el plan de vacunación',                  c:'SALUD',      h:82, k:['dengue','vacunación','minsalud'], d:'2026-11-04', hr:'8:02 AM'},
+  {t:'Boom de IA generativa en universidades: el debate que divide a los rectores',    c:'TECNOLOGÍA', h:79, k:['ia','universidades','educación'], d:'2026-11-04', hr:'7:38 AM'},
+  {t:'Festival Estéreo Picnic confirma sus cabezas de cartel para 2027',               c:'CULTURA',    h:74, k:['estéreo picnic','conciertos','bogotá'], d:'2026-11-04', hr:'7:58 AM'},
+  {t:'Movilidad en Bogotá: así operarán los cierres por las obras de la Caracas',      c:'BOGOTÁ',     h:71, k:['movilidad','caracas','transmilenio'], d:'2026-11-04', hr:'7:56 AM'},
 ].map(x => ({ ...x, s:'El Tiempo' }));
 
 const TOPICS_PF = [
-  {t:'Resultados de Bancolombia superan las previsiones de los analistas',             c:'EMPRESAS',  h:94, k:['bancolombia','utilidades','banca']},
-  {t:'Ecopetrol ajusta su plan de transición energética al 2030',                      c:'ECONOMÍA',  h:90, k:['ecopetrol','energía','transición']},
-  {t:'Startups colombianas levantan US$120 millones en ronda regional',                c:'NEGOCIOS',  h:85, k:['startups','venture capital','rondas']},
-  {t:'Subsidios VIS: los cambios que deben conocer los compradores',                   c:'FINANZAS',  h:81, k:['vivienda','vis','subsidios']},
-  {t:'Exportaciones de café crecen 18% impulsadas por Asia',                           c:'MERCADOS',  h:77, k:['café','exportaciones','asia']},
-  {t:'El Dorado inaugura su nueva terminal de carga aérea',                            c:'EMPRESAS',  h:72, k:['el dorado','logística','carga']},
+  {t:'Resultados de Bancolombia superan las previsiones de los analistas',             c:'EMPRESAS',  h:94, k:['bancolombia','utilidades','banca'], d:'2026-11-04', hr:'3:32 PM'},
+  {t:'Ecopetrol ajusta su plan de transición energética al 2030',                      c:'ECONOMÍA',  h:90, k:['ecopetrol','energía','transición'], d:'2026-11-04', hr:'2:57 PM'},
+  {t:'Startups colombianas levantan US$120 millones en ronda regional',                c:'NEGOCIOS',  h:85, k:['startups','venture capital','rondas'], d:'2026-11-04', hr:'2:42 PM'},
+  {t:'Subsidios VIS: los cambios que deben conocer los compradores',                   c:'FINANZAS',  h:81, k:['vivienda','vis','subsidios'], d:'2026-11-04', hr:'1:16 PM'},
+  {t:'Exportaciones de café crecen 18% impulsadas por Asia',                           c:'MERCADOS',  h:77, k:['café','exportaciones','asia'], d:'2026-11-04', hr:'12:32 PM'},
+  {t:'El Dorado inaugura su nueva terminal de carga aérea',                            c:'EMPRESAS',  h:72, k:['el dorado','logística','carga'], d:'2026-11-04', hr:'11:15 AM'},
 ].map(x => ({ ...x, s:'Portafolio' }));
 
 const TOPICS_TOP = [
@@ -1436,13 +1446,19 @@ const Topics = (() => {
     ul.innerHTML = list.map((t, i) => {
       const cls = (t.s === 'Portafolio') ? 'pf' : 'et';
       const keys = (t.k || []).map(k => `<span>#${escapeHtml(k)}</span>`).join('');
+      const timeStr = (t.d && t.hr) ? `${escapeHtml(t.d)} · ${escapeHtml(t.hr)}` : (t.hr || t.d || '');
+      const timeBadge = timeStr ? `<span class="topic-time" title="Fecha real de publicación: ${timeStr}"><i class="fa-regular fa-clock"></i> ${timeStr}</span>` : '';
+      const titleHtml = t.u
+        ? `<a href="${escapeHtml(t.u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t.t)}</a>`
+        : escapeHtml(t.t);
       return `<li class="topic-row" style="--d:${i * 70}ms">
         <span class="topic-rank">${pad2(i + 1)}</span>
         <div class="topic-main">
-          <h4 class="topic-title">${escapeHtml(t.t)}</h4>
+          <h4 class="topic-title">${titleHtml}</h4>
           <div class="topic-meta">
             <span class="tag">${escapeHtml(t.c || '—')}</span>
             <span class="topic-src ${cls}">${escapeHtml(t.s || '')}</span>
+            ${timeBadge}
             <span class="heat"><i style="width:${Math.min(100, t.h || 0)}%"></i></span>
             <span class="heat-num">${t.h || 0}</span>
           </div>

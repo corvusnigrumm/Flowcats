@@ -5,7 +5,11 @@ build/
 dist/
 .env
 flowcards_log.txt
-~$*.xlsx
+*.log
+error.txt
+~$*
+desktop.ini
+*.tmp
 .vscode/
 .idea/
 marfeel_session.json

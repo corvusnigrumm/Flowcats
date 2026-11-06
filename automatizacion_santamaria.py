@@ -29,9 +29,13 @@ import os
 import json
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# Zona horaria oficial de Colombia (UTC-5)
+COLOMBIA_TZ = timezone(timedelta(hours=-5))
 
 from typing import Dict, TypedDict
 
@@ -144,8 +148,8 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/rss+xml, application/xml, text/xml, */*",
-    "Accept-Language": "es-CO,es;q=0.9",
+    "Accept": "text/html, application/xhtml+xml, application/rss+xml, application/xml, text/xml, */*",
+    "Accept-Language": "es-CO,es;q=0.9,en;q=0.8",
 }
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
@@ -255,24 +259,76 @@ def shorten_title_smart(title: str, max_words: int = 10) -> str:
     return clean_and_format_title(title, max_words=max_words)
 
 def parse_pubdate(pubdate_str: str):
+    """Parsea fechas de feeds o metadatos y las normaliza rigurosamente
+    a la zona horaria oficial de Colombia (UTC-5, formato YYYY-MM-DD y 12 horas)."""
     if not pubdate_str:
-        dt = datetime.now()
-        local = dt.astimezone()
-        hora_12 = local.strftime("%I:%M %p").lstrip("0")
-        return local.strftime("%Y-%m-%d"), hora_12, local.timestamp()
+        dt = datetime.now(COLOMBIA_TZ)
+        hora_12 = dt.strftime("%I:%M %p").lstrip("0")
+        return dt.strftime("%Y-%m-%d"), hora_12, dt.timestamp()
+    
+    clean_str = str(pubdate_str).strip()
+
+    # Si viene con 'Actualizado: ...', tomar solo la fecha de publicación inicial
+    if "actualizado" in clean_str.lower():
+        clean_str = re.split(r'actualizado', clean_str, flags=re.IGNORECASE)[0].strip()
+
+    # Extraer si viene pegado a texto (ej: ISO dentro de una frase)
+    m_iso = re.search(r'(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:[Zz]|[\+\-]\d{2}:?\d{2})?)', clean_str)
+    if m_iso:
+        clean_str = m_iso.group(1)
+
+    dt = None
+
+    # 1. Intentar formato ISO 8601 (el más común en El Tiempo y Portafolio)
     try:
-        dt = parsedate_to_datetime(pubdate_str)
+        iso_str = clean_str.replace("Z", "+00:00")
+        iso_str = re.sub(r'([\+\-]\d{2})(\d{2})$', r'\1:\2', iso_str)
+        dt = datetime.fromisoformat(iso_str)
     except Exception:
+        pass
+
+    # 2. Intentar formato RFC 2822 (formato estándar de feeds RSS clásicos)
+    if dt is None:
         try:
-            dt = datetime.fromisoformat(pubdate_str)
+            dt = parsedate_to_datetime(clean_str)
         except Exception:
-            dt = datetime.now()
-            local = dt.astimezone()
-            hora_12 = local.strftime("%I:%M %p").lstrip("0")
-            return local.strftime("%Y-%m-%d"), hora_12, local.timestamp()
-    local = dt.astimezone()
-    hora_12 = local.strftime("%I:%M %p").lstrip("0")
-    return local.strftime("%Y-%m-%d"), hora_12, local.timestamp()
+            pass
+
+    # 3. Formato fecha punto dd.mm.yyyy HH:MM (texto HTML en El Tiempo y Portafolio)
+    if dt is None:
+        m_co = re.search(r'(\d{1,2})[\./\-](\d{1,2})[\./\-](\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?', clean_str)
+        if m_co:
+            day, month, year, hour, minute = int(m_co.group(1)), int(m_co.group(2)), int(m_co.group(3)), int(m_co.group(4)), int(m_co.group(5))
+            second = int(m_co.group(6)) if m_co.group(6) else 0
+            dt = datetime(year, month, day, hour, minute, second, tzinfo=COLOMBIA_TZ)
+
+    # 4. Formatos alternativos comunes en medios
+    if dt is None:
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+            "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
+            "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M",
+            "%Y-%m-%d"
+        ):
+            try:
+                dt = datetime.strptime(clean_str, fmt)
+                break
+            except Exception:
+                pass
+
+    if dt is None:
+        print(f"   [!] Advertencia: No se pudo parsear fecha '{pubdate_str}', usando hora oficial actual.")
+        dt = datetime.now(COLOMBIA_TZ)
+
+    # Convertir rigurosamente a zona horaria de Colombia (UTC-5)
+    if dt.tzinfo is not None:
+        dt_col = dt.astimezone(COLOMBIA_TZ)
+    else:
+        # Fechas ingenuas (sin tz) de diarios colombianos pertenecen a COLOMBIA_TZ
+        dt_col = dt.replace(tzinfo=COLOMBIA_TZ)
+
+    hora_12 = dt_col.strftime("%I:%M %p").lstrip("0")
+    return dt_col.strftime("%Y-%m-%d"), hora_12, dt_col.timestamp()
 
 def make_amp_url(url: str, url_base: str) -> str:
     """Inserta /amp/ en la URL específica del diario."""
@@ -293,7 +349,7 @@ def analyze_seo_potential(article: dict) -> dict:
     score = 35
     reasons = []
 
-    age_hours = max(0.0, (datetime.now().astimezone().timestamp() - float(article.get("timestamp", 0))) / 3600)
+    age_hours = max(0.0, (datetime.now(COLOMBIA_TZ).timestamp() - float(article.get("timestamp", 0))) / 3600)
     if age_hours <= 6:
         score += 16
         reasons.append("muy reciente")
@@ -698,7 +754,13 @@ def export_temas_del_dia(articles: list, work_dir: str) -> str | None:
             ws.cell(row=row, column=4, value="")
 
         wb.save(target_file)
-        print(f"\n[LISTO] Guardado 'TEMAS DEL DÍA.xlsx' en dist con el Top 8 de noticias.")
+        if base_dir and os.path.abspath(base_dir) != os.path.abspath(dist_dir):
+            try:
+                base_target = os.path.join(base_dir, os.path.basename(target_file))
+                shutil.copy2(target_file, base_target)
+            except Exception:
+                pass
+        print(f"\n[LISTO] Guardado 'TEMAS DEL DÍA.xlsx' con el Top 8 de noticias.")
         return target_file
     except PermissionError:
         print("\n[ERROR CRÍTICO] 'TEMAS DEL DÍA.xlsx' en dist está abierto en Excel. Ciérrelo para actualizar.")
@@ -707,66 +769,6 @@ def export_temas_del_dia(articles: list, work_dir: str) -> str | None:
         print(f"\n[ERROR] Falló la exportación de Temas del Día: {e}")
         return None
 
-
-def is_subscriber_only(article_url: str) -> bool:
-    """Verifica si un articulo de El Tiempo es exclusivo para suscriptores.
-    Aplica filtros precisos para no confundir con menús JS globales."""
-    try:
-        resp = requests.get(article_url, headers=HEADERS, timeout=10)
-        resp.raise_for_status()
-        html_content = resp.text
-        lower_html = html_content.lower()
-        
-        # 1. Coincidencias exactas en todo el HTML (para meta tags y variables JS)
-        EXACT_MATCHES = [
-            'content="csuscriptor-modal"',
-            'content="exclusivo suscriptores"',
-            '"premium": true', '"premium":true',
-            'isrestricted":true'
-        ]
-        for match in EXACT_MATCHES:
-            if match in lower_html:
-                return True
-                
-        # 2. Análisis estructural detallado (solo dentro del contenido del artículo)
-        if BeautifulSoup is not None:
-            soup = BeautifulSoup(html_content, "html.parser")
-            article_tag = soup.find("article")
-            
-            if article_tag:
-                # Buscar un badge explícito de premium, pero EVITANDO las recomendaciones 
-                # (elementos asides o cajas en el footer que traen c-suscriptor)
-                header = article_tag.find("header") or article_tag
-                
-                # a. Clases CSS típicas del badge de suscriptor en el encabezado
-                SUBSCRIBER_CLASSES = [
-                    "badge-premium", "badge-subscriber", "premium-badge", "paywall"
-                ]
-                for css_class in SUBSCRIBER_CLASSES:
-                    if header.find(class_=lambda c: c and css_class in c.lower()):
-                        return True
-                        
-                # b. Atributos data- de paywall en el html local
-                PAYWALL_ATTRS = ["data-premium", "data-paywall"]
-                for attr in PAYWALL_ATTRS:
-                    if header.find(attrs={attr: True}):
-                        return True
-                        
-                # c. Texto ET visible en un badge pequeño (exclusivo ET) en el header
-                for tag in header.find_all(["span", "div", "label"]):
-                    # Verificar si la clase del tag sugiere un badge
-                    tag_class = str(tag.get("class", "")).lower()
-                    if tag.get_text(strip=True) == "ET" and ("badge" in tag_class or "label" in tag_class):
-                        return True
-
-    except Exception:
-        pass  # Si falla, asumimos que NO es exclusivo
-    return False
-
-
-# ─────────────────────────────────────────────
-# SCRAPING
-# ─────────────────────────────────────────────
 
 def _request_with_retry(url: str, tries: int = 3, timeout: int = 15) -> requests.Response | None:
     """GET con reintentos ante fallos transitorios de red (timeout, 5xx, 408)."""
@@ -778,8 +780,152 @@ def _request_with_retry(url: str, tries: int = 3, timeout: int = 15) -> requests
         except requests.RequestException:
             if attempt >= tries:
                 return None
-            time.sleep(1.2 * attempt)
+            time.sleep(1.0 * attempt)
     return None
+
+
+def inspect_article_page(article_url: str, check_paywall: bool = False) -> tuple[bool, str | None]:
+    """Descarga e inspecciona la página del artículo:
+    1. Si check_paywall=True, verifica si es exclusivo para suscriptores (solo El Tiempo).
+    2. Extrae la fecha exacta de publicación original de la nota (article:published_time, datePublished, etc.).
+    Devuelve (es_suscriptor, fecha_publicacion_iso)."""
+    try:
+        resp = _request_with_retry(article_url, tries=2, timeout=12)
+        if resp is None:
+            return False, None
+        html_content = resp.text
+        lower_html = html_content.lower()
+        
+        # 1. Verificación de Paywall si se solicita (solo El Tiempo)
+        is_sub = False
+        if check_paywall:
+            EXACT_MATCHES = [
+                'content="csuscriptor-modal"',
+                'content="exclusivo suscriptores"',
+                '"premium": true', '"premium":true',
+                'isrestricted":true'
+            ]
+            for match in EXACT_MATCHES:
+                if match in lower_html:
+                    is_sub = True
+                    break
+                    
+            if not is_sub and BeautifulSoup is not None:
+                soup = BeautifulSoup(html_content, "html.parser")
+                article_tag = soup.find("article")
+                
+                if article_tag:
+                    header = article_tag.find("header") or article_tag
+                    SUBSCRIBER_CLASSES = [
+                        "badge-premium", "badge-subscriber", "premium-badge", "paywall"
+                    ]
+                    for css_class in SUBSCRIBER_CLASSES:
+                        if header.find(class_=lambda c: c and css_class in c.lower()):
+                            is_sub = True
+                            break
+                            
+                    if not is_sub:
+                        PAYWALL_ATTRS = ["data-premium", "data-paywall"]
+                        for attr in PAYWALL_ATTRS:
+                            if header.find(attrs={attr: True}):
+                                is_sub = True
+                                break
+                            
+                    if not is_sub:
+                        for tag in header.find_all(["span", "div", "label"]):
+                            tag_class = str(tag.get("class", "")).lower()
+                            if tag.get_text(strip=True) == "ET" and ("badge" in tag_class or "label" in tag_class):
+                                is_sub = True
+                                break
+
+        # 2. Extracción de fecha exacta original de publicación (article:published_time)
+        pub_exact = None
+        if BeautifulSoup is not None:
+            soup_pub = BeautifulSoup(html_content, "html.parser")
+            
+            # A. Meta tags estándar de fecha de publicación
+            meta_candidates = [
+                ("meta", {"property": "article:published_time"}),
+                ("meta", {"name": "article:published_time"}),
+                ("meta", {"property": "og:article:published_time"}),
+                ("meta", {"itemprop": "datePublished"}),
+                ("meta", {"name": "date"}),
+                ("meta", {"name": "DC.date.issued"}),
+            ]
+            for tag_name, attrs in meta_candidates:
+                meta_tag = soup_pub.find(tag_name, attrs=attrs)
+                if meta_tag and meta_tag.get("content"):
+                    val = meta_tag["content"].strip()
+                    if val:
+                        pub_exact = val
+                        break
+
+            # B. JSON-LD datePublished (schema.org NewsArticle)
+            if not pub_exact:
+                for s in soup_pub.find_all("script", type="application/ld+json"):
+                    try:
+                        data = json.loads(s.string)
+                        if isinstance(data, dict):
+                            val = data.get("datePublished")
+                            if val:
+                                pub_exact = str(val).strip()
+                                break
+                        elif isinstance(data, list):
+                            for item in data:
+                                if isinstance(item, dict) and item.get("datePublished"):
+                                    pub_exact = str(item["datePublished"]).strip()
+                                    break
+                            if pub_exact:
+                                break
+                    except Exception:
+                        pass
+
+            # C. Etiqueta <time datetime="...">
+            if not pub_exact:
+                time_tag = soup_pub.find("time", attrs={"datetime": True})
+                if time_tag and time_tag.get("datetime"):
+                    pub_exact = time_tag["datetime"].strip()
+
+            # D. Elemento HTML con clase de fecha del autor (El Tiempo / Portafolio)
+            if not pub_exact:
+                fecha_el = soup_pub.find(class_=lambda c: c and "fecha" in c)
+                if fecha_el:
+                    txt = fecha_el.get_text(strip=True)
+                    if "actualizado" in txt.lower():
+                        txt = re.split(r'actualizado', txt, flags=re.IGNORECASE)[0].strip()
+                    if txt:
+                        pub_exact = txt
+
+        # E. Fallback por expresiones regulares directas en el HTML
+        if not pub_exact:
+            regex_candidates = [
+                r'property=["\'](?:article:published_time|og:article:published_time)["\']\s+content=["\']([^"\']+)["\']',
+                r'content=["\']([^"\']+)["\']\s+property=["\'](?:article:published_time|og:article:published_time)["\']',
+                r'"datePublished"\s*:\s*["\']([^"\']+)["\']',
+                r'name=["\'](?:article:published_time|date|DC\.date\.issued)["\']\s+content=["\']([^"\']+)["\']',
+                r'content=["\']([^"\']+)["\']\s+name=["\'](?:article:published_time|date|DC\.date\.issued)["\']',
+            ]
+            for pattern in regex_candidates:
+                m = re.search(pattern, html_content, re.IGNORECASE)
+                if m:
+                    pub_exact = m.group(1).strip()
+                    break
+
+        return is_sub, pub_exact
+
+    except Exception:
+        return False, None
+
+
+def is_subscriber_only(article_url: str) -> bool:
+    """Verifica si un artículo de El Tiempo es exclusivo para suscriptores."""
+    is_sub, _ = inspect_article_page(article_url, check_paywall=True)
+    return is_sub
+
+
+# ─────────────────────────────────────────────
+# SCRAPING
+# ─────────────────────────────────────────────
 
 
 def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False) -> dict | None:
@@ -883,11 +1029,19 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             print(f"   [!] Omitido (formato no válido): {item_data['titulo_raw'][:60]}")
             continue
 
-        if check_paywall and is_subscriber_only(art_url):
+        # Inspeccionar artículo para paywall y para extraer fecha exacta de publicación original
+        is_sub, pub_exact = inspect_article_page(art_url, check_paywall=check_paywall)
+        if check_paywall and is_sub:
             file_name_part = str(art_url.split('/')[-1])
             print(f"   [!] Omitido (Solo para suscriptores): {file_name_part[:60]}")
             seen_urls.add(art_url)
             continue
+
+        if pub_exact:
+            f_exact, h_exact, ts_exact = parse_pubdate(pub_exact)
+            item_data["fecha"] = f_exact
+            item_data["hora"] = h_exact
+            item_data["timestamp"] = ts_exact
 
         seen_urls.add(art_url)
         
@@ -1168,6 +1322,14 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
     try:
         wb.save(output_path)
         print(f"\n[LISTO] Guardado con éxito el libro: {output_path}")
+        # Sincronizar también en base_dir si es diferente de dist_dir
+        base_dir, dist_dir = resolve_dirs()
+        if base_dir and os.path.abspath(base_dir) != os.path.abspath(dist_dir):
+            try:
+                base_target = os.path.join(base_dir, os.path.basename(output_path))
+                shutil.copy2(output_path, base_target)
+            except Exception:
+                pass
     except PermissionError:
         print(f"\n[ERROR CRÍTICO] Microsoft Excel tiene abierto el archivo '{book_name}.xlsx'.")
         print("POR FAVOR CIERRE EL EJECUTABLE DE EXCEL O EL ARCHIVO E INICIE LA BÚSQUEDA NUEVAMENTE.")
@@ -1277,7 +1439,6 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
         p_config = PORTAFOLIO_CONFIG
         p_out_path = os.path.join(dist_dir, str(p_config["output_file"]))
         p_url_base = str(p_config["url_base"])
-        is_portafolio = ("portafolio" in p_url_base.lower())
 
         p_seen_urls = set(global_seen_urls)
         p_seen_titles = set()
@@ -1285,7 +1446,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
         for group_label, feed_list in feeds_grouped_dict.items():
             pct = int((current_task / total_tasks) * 100)
             print(f"\nEspere un momento, buscando noticias para Portafolio - {group_label} ({pct}%)")
-            art = fetch_top_from_group(feed_list, group_label, p_url_base, p_seen_urls, check_paywall=is_portafolio)
+            art = fetch_top_from_group(feed_list, group_label, p_url_base, p_seen_urls, check_paywall=False)
             current_task += 1
             if art:
                 title_key = art["titulo_raw"].strip().lower()
