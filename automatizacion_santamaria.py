@@ -32,6 +32,7 @@ import urllib.parse
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import shutil
+from copy import copy
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Zona horaria oficial de Colombia (UTC-5)
@@ -554,7 +555,8 @@ def shorten_to_25_chars(title: str) -> str:
     """Asegura de forma estricta que el titular tenga MÁXIMO 25 caracteres y no termine en palabras colgantes o puntuación suelta."""
     if not title:
         return "Sin título"
-    clean = re.sub(r'[^\w\sÁÉÍÓÚáéíóúñÑüÜ.,;:\-]', '', str(title).strip()).strip()
+    # % y $ se conservan: "Subsidios caen 91%" pierde el sentido sin el símbolo
+    clean = re.sub(r'[^\w\sÁÉÍÓÚáéíóúñÑüÜ.,;:%$\-]', '', str(title).strip()).strip()
     clean = clean.rstrip(".,;: -")
     if len(clean) <= 25:
         words = clean.split()
@@ -659,108 +661,488 @@ def resolve_dirs():
 MAX_FETCH_WORKERS = 6
 
 
-def export_temas_del_dia(articles: list, work_dir: str) -> str | None:
-    """
-    Selecciona las mejores 8 noticias de El Tiempo / Portafolio, genera para cada una un titular de <=25 caracteres con IA Groq
-    y actualiza la plantilla 'TEMAS DEL DÍA.xlsx' en la carpeta dist.
-    """
-    if not articles:
-        print("\n[!] No hay artículos para generar Temas del Día.")
+# ─────────────────────────────────────────────
+# TEMAS DEL DÍA — ranking comparativo de las notas del día
+# ─────────────────────────────────────────────
+# A diferencia de Flowcards (una nota por sección), Temas del Día reúne TODAS
+# las notas publicadas hoy en el medio, las compara entre sí y decide cuál va
+# de primera, de segunda... hasta la octava, dejando el motivo de cada puesto.
+
+TEMAS_TOTAL = 8              # Siempre se entregan 8 temas por medio
+TEMAS_SHORTLIST = 14         # Mínimo de candidatas: si hoy hay menos, se completa con días anteriores
+TEMAS_MAX_CANDIDATES = 70    # Tope de notas que entran al análisis comparativo
+TEMAS_MAX_PER_SECTION = 2    # Variedad de secciones en el modo heurístico
+TEMAS_FIRST_ROW = 3          # La plantilla deja filas 1-2 para título y encabezados
+GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "qwen/qwen3.6-27b"]
+
+# Nombre legible de cada feed de Portafolio: el ranking compara entre secciones reales,
+# no entre los grupos de Flowcards.
+PORTAFOLIO_SECTION_NAMES = {
+    "economia": "Economía",
+    "indicadores-economicos": "Indicadores",
+    "tendencias": "Tendencias",
+    "internacional": "Internacional",
+    "emprendimiento": "Emprendimiento",
+    "innovacion": "Innovación",
+    "energia": "Energía",
+    "sostenibilidad": "Sostenibilidad",
+    "negocios": "Negocios",
+    "mis-finanzas": "Mis finanzas",
+}
+
+
+def _temas_feeds_for(medio: str) -> tuple[list[tuple[str, str]], str]:
+    """Devuelve ([(sección, url_feed)], url_base) de un medio para Temas del Día."""
+    if medio == "Portafolio":
+        feeds = []
+        for urls in PORTAFOLIO_CONFIG["feeds_grouped"].values():
+            for u in urls:
+                slug = u.rstrip("/").split("/")[-1].replace(".xml", "")
+                feeds.append((PORTAFOLIO_SECTION_NAMES.get(slug, slug.replace("-", " ").title()), u))
+        return feeds, str(PORTAFOLIO_CONFIG["url_base"])
+    config = SITES["El Tiempo"]
+    return list(config["feeds"].items()), config["url_base"]
+
+
+def _story_key(url: str) -> str:
+    """Clave de una nota sin esquema, www, parámetros ni barra final (misma nota en varios feeds)."""
+    parts = urllib.parse.urlsplit(url)
+    return (parts.netloc.lower().replace("www.", "") + parts.path.rstrip("/")).lower()
+
+
+def _title_tokens(title: str) -> set:
+    return {w for w in re.findall(r"\w+", title.lower()) if len(w) > 3 and w not in STOP_WORDS}
+
+
+def _similar_titles(a: str, b: str) -> bool:
+    """True si dos titulares parecen contar el mismo hecho (comparten la mayoría de palabras clave)."""
+    ta, tb = _title_tokens(a), _title_tokens(b)
+    if len(ta) < 3 or len(tb) < 3:
+        return False
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.6
+
+
+def _to_int(value, default: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _plain_text(text: str, limit: int) -> str:
+    clean = re.sub(r"<[^>]+>", " ", str(text or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:limit]
+
+
+def collect_temas_candidates(medio: str) -> list[dict]:
+    """Reúne todas las notas de hoy de todas las secciones del medio (sin el historial de Flowcards).
+    Si hoy hay pocas, completa con las más recientes de días anteriores, marcadas como tal."""
+    feeds, url_base = _temas_feeds_for(medio)
+    today = datetime.now(COLOMBIA_TZ).strftime("%Y-%m-%d")
+    print(f"\n>> [{medio}] Reuniendo las notas del día de {len(feeds)} secciones...")
+
+    by_key: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as pool:
+        future_map = {pool.submit(_parse_feed_items, url): section for section, url in feeds}
+        results = {}
+        for future in as_completed(future_map):
+            section = future_map[future]
+            try:
+                results[section] = future.result()
+            except Exception as exc:
+                results[section] = ([], str(exc))
+    # Recorrer en el orden de las secciones para que la sección principal sea estable
+    for section, _ in feeds:
+        items, error = results.get(section, ([], "sin respuesta"))
+        if error:
+            print(f"   [!] {medio} - {section}: {error}")
+            continue
+        for item in items:
+            if _noise_reason(item):
+                continue
+            key = _story_key(item["art_url"])
+            if key in by_key:
+                if section not in by_key[key]["secciones"]:
+                    by_key[key]["secciones"].append(section)
+                continue
+            by_key[key] = {**item, "categoria": section, "secciones": [section]}
+
+    pool_items, seen_titles = [], set()
+    for art in sorted(by_key.values(), key=lambda a: a["timestamp"], reverse=True):
+        title_key = art["titulo_raw"].strip().lower()
+        if not title_key or title_key in seen_titles:
+            continue
+        seen_titles.add(title_key)
+        pool_items.append(art)
+
+    # Verificar cada nota en su página ANTES de comparar: fecha real de publicación (el RSS puede traer
+    # la de actualización) y, en El Tiempo, descartar exclusivas para suscriptores, igual que en Flowcards.
+    pool_items = pool_items[:TEMAS_MAX_CANDIDATES + 30]
+    check_paywall = medio == "El Tiempo"
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        checks = list(pool.map(lambda a: inspect_article_page(a["art_url"], check_paywall=check_paywall), pool_items))
+    verified, exclusivas = [], 0
+    for art, (is_sub, pub_exact) in zip(pool_items, checks):
+        if is_sub:
+            exclusivas += 1
+            continue
+        if pub_exact:
+            art["fecha"], art["hora"], art["timestamp"] = parse_pubdate(pub_exact)
+        verified.append(art)
+    if exclusivas:
+        print(f"   [i] {medio}: {exclusivas} notas exclusivas para suscriptores quedan fuera de la comparación.")
+    pool_items = sorted(verified, key=lambda a: a["timestamp"], reverse=True)
+
+    candidates = [a for a in pool_items if a["fecha"] == today]
+    if len(candidates) < TEMAS_SHORTLIST:
+        extra = [a for a in pool_items if a["fecha"] != today][: TEMAS_SHORTLIST - len(candidates)]
+        if extra:
+            print(f"   [i] {medio} solo tiene {len(candidates)} notas de hoy; se suman {len(extra)} recientes de días anteriores (marcadas).")
+        candidates += extra
+    candidates = candidates[:TEMAS_MAX_CANDIDATES]
+
+    for art in candidates:
+        url = art["art_url"]
+        art.update({
+            "url_original": url,
+            "url_amp": make_amp_url(url, url_base),
+            "medio": medio,
+            "source_name": medio,
+            "es_de_hoy": art["fecha"] == today,
+            "titulo_3": clean_and_format_title(art["titulo_raw"]),
+        })
+    de_hoy = sum(1 for a in candidates if a["es_de_hoy"])
+    print(f"   [{medio}] {de_hoy} notas de hoy entran a la comparación ({len(candidates)} candidatas en total).")
+    return candidates
+
+
+def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, str]:
+    """Llama a Groq probando los modelos de respaldo; devuelve (json, modelo) o (None, '')."""
+    api_key = get_groq_api_key()
+    if not api_key:
+        return None, ""
+    try:
+        from groq import Groq
+        client = Groq(api_key=api_key, timeout=90)
+    except Exception:
+        return None, ""
+    for model in GROQ_FALLBACK_MODELS:
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_completion_tokens=max_tokens,
+                response_format={"type": "json_object"},
+            )
+            content = resp.choices[0].message.content
+            if content:
+                return json.loads(content), model
+        except Exception as exc:
+            print(f"   [i] {model} no entregó el ranking ({type(exc).__name__}: {str(exc)[:160]}); probando otro modelo.")
+    return None, ""
+
+
+def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int) -> tuple[list[dict], str, str] | None:
+    """Pide a la IA comparar todas las notas y ordenarlas del puesto 1 al `wanted`, con motivo por puesto."""
+    if not get_groq_api_key():
+        return None
+    now = datetime.now(COLOMBIA_TZ)
+    perfil = "diario general de Colombia" if medio == "El Tiempo" else "diario económico y de negocios de Colombia"
+    lines = []
+    for i, art in enumerate(candidates, 1):
+        marca = "" if art["es_de_hoy"] else " [DÍA ANTERIOR]"
+        secciones = ", ".join(art["secciones"])
+        lines.append(f"{i}. [{secciones}] {art['hora']}{marca} | {art['titulo_raw']} | {_plain_text(art.get('resumen', ''), 180)}")
+    listado = "\n".join(lines)
+
+    prompt = f"""Eres el editor jefe de portada de {medio} ({perfil}).
+Hoy es {now:%Y-%m-%d} y son las {now:%I:%M %p} en Bogotá. Estas son TODAS las notas publicadas hoy en el sitio ({len(candidates)}):
+
+{listado}
+
+TAREA: compara las notas ENTRE SÍ y arma el orden de 'Temas del Día': cuál va de primera, de segunda, de tercera... hasta el puesto {wanted}.
+
+CRITERIOS, en orden de peso:
+1. Impacto: a cuántas personas afecta y qué tan grave o trascendente es (país, bolsillo, seguridad, salud, instituciones).
+2. Interés de audiencia y de búsqueda: lo que la gente está buscando o comentando hoy.
+3. Novedad: un hecho nuevo de hoy pesa más que un seguimiento o una nota de días anteriores.
+4. Utilidad para el lector: servicio, cifras, decisiones de dinero.
+5. Variedad: no pongas dos notas del mismo hecho; si dos notas pesan parecido, reparte entre secciones.
+Las notas marcadas [DÍA ANTERIOR] solo entran si no hay suficientes notas de hoy con peso.
+
+Para CADA puesto entrega:
+- "motivo": una o dos frases que COMPAREN con los puestos vecinos. Del puesto 2 en adelante di por qué queda por debajo de la anterior y por encima de la siguiente, nombrando esos temas (ej.: "Va detrás de la reforma pensional porque afecta a menos personas, pero por encima del clásico porque mueve el bolsillo de todos"). En el puesto 1 di por qué ninguna otra la supera. Nada genérico ni que sirva para cualquier nota.
+- "titular_25": titular de portada de 15 a 24 caracteres (nunca más de 25), con sujeto y verbo o frase con sentido, sin terminar en preposición.
+- "puntaje": peso editorial de 0 a 100; nunca sube al bajar de puesto.
+
+Responde SOLO con JSON:
+{{"criterio_general": "dos frases sobre qué marca la agenda de hoy",
+ "ranking": [{{"puesto": 1, "id": 12, "puntaje": 95, "titular_25": "...", "motivo": "..."}}]}}
+Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lista."""
+
+    system = ("Eres un editor jefe de portada con criterio periodístico riguroso. Comparas notas entre sí, "
+              "justificas cada puesto con argumentos concretos y respondes únicamente en JSON.")
+    data, model = _groq_json(system, prompt, 6000)
+    if not data or not isinstance(data.get("ranking"), list):
+        print(f"   [!] La IA no devolvió un ranking válido para {medio}; se usa el ranking heurístico.")
+        return None
+
+    picked, used = [], set()
+    entries = [e for e in data["ranking"] if isinstance(e, dict)]
+    for entry in sorted(entries, key=lambda e: _to_int(e.get("puesto"), 999)):
+        idx = _to_int(entry.get("id"), 0) - 1
+        if not (0 <= idx < len(candidates)) or idx in used:
+            continue
+        used.add(idx)
+        picked.append({
+            "idx": idx,
+            "puntaje": max(0, min(100, _to_int(entry.get("puntaje"), 0))),
+            "titular_25": str(entry.get("titular_25", "") or "").strip(),
+            "motivo": _plain_text(entry.get("motivo", ""), 320),
+        })
+    if not picked:
+        print(f"   [!] El ranking de la IA para {medio} no traía ids válidos; se usa el heurístico.")
+        return None
+    return picked, _plain_text(data.get("criterio_general", ""), 400), model
+
+
+def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | None = None) -> list[dict]:
+    """Ranking sin IA: puntaje editorial + presencia en varias secciones, con variedad de secciones
+    y sin repetir el mismo hecho. Cada puesto explica su puntaje frente al anterior."""
+    exclude = exclude or set()
+    scored = []
+    for i, art in enumerate(candidates):
+        if i in exclude:
+            continue
+        seo = analyze_seo_potential(art)
+        score = seo["seo_score"] + 5 * (len(art["secciones"]) - 1) - (0 if art["es_de_hoy"] else 15)
+        scored.append((max(0, min(100, score)), art["timestamp"], i, seo["seo_reason"]))
+    scored.sort(reverse=True)
+
+    picked, per_section = [], {}
+    # Primera pasada con variedad estricta; la segunda la relaja para completar siempre el número pedido.
+    for strict in (True, False):
+        for score, _, i, reason in scored:
+            if len(picked) >= wanted:
+                break
+            if any(p["idx"] == i for p in picked):
+                continue
+            art = candidates[i]
+            if strict:
+                if per_section.get(art["categoria"], 0) >= TEMAS_MAX_PER_SECTION:
+                    continue
+                if any(_similar_titles(art["titulo_raw"], candidates[p["idx"]]["titulo_raw"]) for p in picked):
+                    continue
+            per_section[art["categoria"]] = per_section.get(art["categoria"], 0) + 1
+            picked.append({"idx": i, "puntaje": score, "reason": reason, "titular_25": ""})
+
+    picked.sort(key=lambda p: -p["puntaje"])
+    for pos, p in enumerate(picked, 1):
+        art = candidates[p["idx"]]
+        if pos == 1:
+            comparacion = "la nota con más peso editorial del día"
+        else:
+            comparacion = f"queda detrás del puesto {pos - 1} ({picked[pos - 2]['puntaje']} pts)"
+        extras = []
+        if len(art["secciones"]) > 1:
+            extras.append(f"aparece en {len(art['secciones'])} secciones ({', '.join(art['secciones'])})")
+        if not art["es_de_hoy"]:
+            extras.append("es de un día anterior y entra para completar los 8")
+        detalle = f"; {'; '.join(extras)}" if extras else ""
+        p["motivo"] = f"{p['puntaje']}/100, {comparacion}: {p['reason']}{detalle}."
+    return picked
+
+
+def select_temas_del_dia(medio: str, on_step=None) -> dict:
+    """Arma los 8 Temas del Día de un medio. Devuelve {medio, items, criterio, fuente, candidatas, de_hoy}.
+    `on_step` se llama al terminar cada etapa (para la barra de progreso)."""
+    step = on_step or (lambda: None)
+    candidates = collect_temas_candidates(medio)
+    step()
+    result = {"medio": medio, "items": [], "criterio": "", "fuente": "",
+              "candidatas": len(candidates), "de_hoy": sum(1 for a in candidates if a["es_de_hoy"])}
+    if not candidates:
+        print(f"   [!] No se encontraron notas para Temas del Día en {medio}.")
+        step()
+        step()
+        return result
+
+    wanted = min(TEMAS_TOTAL, len(candidates))
+    print(f"   [{medio}] Comparando {len(candidates)} notas para decidir el orden del 1 al {TEMAS_TOTAL}...")
+    ai = rank_temas_with_groq(candidates, medio, wanted)
+    if ai:
+        shortlist, criterio, model = ai
+        fuente = f"Groq ({model})"
+    else:
+        shortlist, criterio, fuente = [], "", "Heurístico"
+    if len(shortlist) < wanted:
+        relleno = rank_temas_heuristic(candidates, wanted - len(shortlist), exclude={p["idx"] for p in shortlist})
+        if shortlist:
+            for r in relleno:
+                r["motivo"] = "Completa el ranking (la IA no la ubicó): " + r["motivo"]
+        shortlist += relleno
+    if not criterio:
+        criterio = ("Orden por puntaje editorial: peso de la sección, frescura, tracción de tendencia y presencia "
+                    f"en varias secciones, con máximo {TEMAS_MAX_PER_SECTION} notas por sección.")
+    step()
+
+    # Las candidatas ya vienen verificadas (fecha real y sin exclusivas), así que el orden se respeta tal cual.
+    final = [(p, dict(candidates[p["idx"]])) for p in shortlist[:TEMAS_TOTAL]]
+
+    used_titles = set()
+    for pos, (p, art) in enumerate(final, 1):
+        titular = shorten_to_25_chars(p["titular_25"]) if p.get("titular_25") else ""
+        if not titular or len(titular.split()) < 2 or titular.lower() in used_titles:
+            titular = generate_temas_del_dia_headline(art)
+        if titular.lower() in used_titles:
+            titular = shorten_to_25_chars(art["titulo_raw"])
+        used_titles.add(titular.lower())
+        art.update({
+            "ranking": pos,
+            "titulo_temas_25": titular,
+            "motivo_ranking": p.get("motivo") or "—",
+            "seo_score": p.get("puntaje") or 0,
+            "analysis_source": fuente,
+        })
+        result["items"].append(art)
+    step()
+
+    result.update({"criterio": criterio, "fuente": fuente})
+    if len(result["items"]) < TEMAS_TOTAL:
+        print(f"   [!] {medio}: solo {len(result['items'])} notas aptas en total; no alcanzan para {TEMAS_TOTAL}.")
+    return result
+
+
+def _copy_style(src, dst) -> None:
+    dst.font = copy(src.font)
+    dst.fill = copy(src.fill)
+    dst.border = copy(src.border)
+    dst.alignment = copy(src.alignment)
+
+
+def _new_temas_workbook():
+    """Libro con el mismo esquema de la plantilla, por si la plantilla no está disponible."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TEMAS DEL DÍA"
+    ws["A1"] = "TEMAS DEL DÍA"
+    ws["A1"].font = Font(name="Century Gothic", bold=True, size=14)
+    ws.merge_cells("A1:D1")
+    hdr_fill = PatternFill("solid", fgColor="000000")
+    hdr_font = Font(name="Century Gothic", bold=True, color="FFFFFF", size=11)
+    for col, texto in enumerate(["RANKING", "CARACTERES", "TÍTULO", "URL"], 1):
+        cell = ws.cell(row=2, column=col, value=texto)
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = thin_border()
+    return wb
+
+
+def _fill_temas_sheet(ws, ranking: dict) -> None:
+    """Escribe un ranking en la hoja: columnas A-D de la plantilla + sección, publicación y motivo."""
+    medio = ranking["medio"]
+    hoy = datetime.now(COLOMBIA_TZ).strftime("%Y-%m-%d")
+    last_row = TEMAS_FIRST_ROW + TEMAS_TOTAL - 1
+
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row == 1 or rng.min_row > last_row:
+            ws.unmerge_cells(str(rng))
+    ws["A1"] = f"TEMAS DEL DÍA · {medio} · {hoy}"
+    ws.merge_cells("A1:G1")
+
+    header_src = ws.cell(row=2, column=4)
+    for col, texto in ((5, "SECCIÓN"), (6, "PUBLICADA"), (7, "POR QUÉ VA EN ESE PUESTO")):
+        cell = ws.cell(row=2, column=col, value=texto)
+        _copy_style(header_src, cell)
+
+    body_font = copy(ws.cell(row=TEMAS_FIRST_ROW, column=3).font)
+    wrap = Alignment(wrap_text=True, vertical="top")
+    items = ranking["items"]
+    for pos in range(1, TEMAS_TOTAL + 1):
+        row = TEMAS_FIRST_ROW + pos - 1
+        art = items[pos - 1] if pos <= len(items) else None
+        url = (art.get("url_amp") or art.get("url_original", "")) if art else ""
+        values = [
+            pos,
+            f"=+LEN(C{row})",
+            art["titulo_temas_25"] if art else "",
+            url,
+            ", ".join(art["secciones"]) if art else "",
+            f"{art['fecha']} {art['hora']}" if art else "",
+            art["motivo_ranking"] if art else "",
+        ]
+        for col, value in enumerate(values, 1):
+            cell = ws.cell(row=row, column=col, value=value)
+            cell.hyperlink = None
+            if col >= 5:
+                cell.font = copy(body_font)
+                cell.alignment = wrap
+        url_cell = ws.cell(row=row, column=4)
+        if url:
+            url_cell.hyperlink = url
+            url_cell.font = Font(name="Century Gothic", color="0277BD", underline="single", size=10)
+        ws.row_dimensions[row].height = 48 if art else 15
+
+    # Resumen del análisis debajo de la tabla
+    for row in range(last_row + 1, last_row + 5):
+        for col in range(1, 8):
+            ws.cell(row=row, column=col, value=None)
+    crit_row, info_row = last_row + 2, last_row + 3
+    ws.cell(row=crit_row, column=1, value="CRITERIO DEL DÍA").font = Font(bold=True)
+    ws.cell(row=crit_row, column=2, value=ranking["criterio"]).alignment = wrap
+    ws.merge_cells(start_row=crit_row, start_column=2, end_row=crit_row, end_column=7)
+    ws.row_dimensions[crit_row].height = 45
+    ws.cell(row=info_row, column=1, value="ANÁLISIS").font = Font(bold=True)
+    ws.cell(row=info_row, column=2,
+            value=f"{ranking['de_hoy']} notas de hoy comparadas ({ranking['candidatas']} candidatas) · Motor: {ranking['fuente']}")
+    ws.merge_cells(start_row=info_row, start_column=2, end_row=info_row, end_column=7)
+
+    for col, width in (("C", 28), ("D", 60), ("E", 20), ("F", 18), ("G", 75)):
+        ws.column_dimensions[col].width = width
+
+
+def export_temas_del_dia(rankings: list[dict], work_dir: str) -> str | None:
+    """Guarda 'TEMAS DEL DÍA.xlsx' en dist con una hoja por medio (8 puestos cada una).
+    `rankings` es la lista que devuelve select_temas_del_dia para cada medio."""
+    rankings = [r for r in rankings if r]
+    if not rankings:
+        print("\n[!] No hay rankings para generar Temas del Día.")
         return None
 
     base_dir, dist_dir = resolve_dirs()
     target_file = os.path.join(dist_dir, "TEMAS DEL DÍA.xlsx")
 
-    # Buscar plantilla existente en dist o en la raíz
-    template_candidates = [
-        target_file,
-        os.path.join(dist_dir, "TEMAS DEL DIA.xlsx"),
-        os.path.join(base_dir, "TEMAS DEL DÍA.xlsx"),
-        os.path.join(base_dir, "TEMAS DEL DIA.xlsx"),
-        os.path.join(work_dir, "TEMAS DEL DÍA.xlsx"),
-        os.path.join(work_dir, "TEMAS DEL DIA.xlsx"),
-    ]
-    template_file = None
-    for cand in template_candidates:
-        if os.path.exists(cand):
-            template_file = cand
-            break
-
-    # Ordenar noticias por puntaje SEO o frescura y elegir las 8 mejores
-    top_8 = sorted(
-        articles,
-        key=lambda x: (x.get("seo_score", 0), x.get("timestamp", 0)),
-        reverse=True
-    )[:8]
-
-    print(f"\n--- PROCESANDO TEMAS DEL DÍA (Top 8 noticias con IA Groq) ---")
+    # Plantilla limpia primero (empaquetada en el .exe o la del proyecto); la salida anterior es el último recurso.
+    template_candidates = []
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        template_candidates.append(os.path.join(bundle_dir, "TEMAS DEL DÍA.xlsx"))
+    for folder in (base_dir, work_dir, dist_dir):
+        template_candidates += [os.path.join(folder, "TEMAS DEL DÍA.xlsx"), os.path.join(folder, "TEMAS DEL DIA.xlsx")]
+    template_file = next((c for c in template_candidates if os.path.exists(c)), None)
 
     try:
-        if template_file and os.path.exists(template_file):
-            wb = openpyxl.load_workbook(template_file)
-            ws = wb.active
-        else:
-            # Crear libro con formato si no existe
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "TEMAS DEL DÍA"
-            
-            # Encabezados
-            encabezados = ["RANKING", "CARACTERES", "TÍTULO (<= 25 chars)", "URL"]
-            hdr_fill = PatternFill("solid", fgColor="000000")
-            hdr_font = Font(name="Century Gothic", bold=True, color="FFFFFF", size=11)
-            hdr_align = Alignment(horizontal="center", vertical="center")
-            ws.row_dimensions[1].height = 25
-            for col, texto in enumerate(encabezados, 1):
-                cell = ws.cell(row=1, column=col, value=texto)
-                cell.fill = hdr_fill
-                cell.font = hdr_font
-                cell.alignment = hdr_align
-                cell.border = thin_border()
-            ws.column_dimensions["A"].width = 12
-            ws.column_dimensions["B"].width = 15
-            ws.column_dimensions["C"].width = 35
-            ws.column_dimensions["D"].width = 65
-
-        used_titles = set()
-        for idx, art in enumerate(top_8, 1):
-            row = idx + 2  # Filas 3 a 10
-            titular_25 = generate_temas_del_dia_headline(art)
-            if titular_25.lower() in used_titles:
-                titular_25 = shorten_to_25_chars(art.get("titulo_raw", ""))
-                if titular_25.lower() in used_titles:
-                    titular_25 = shorten_to_25_chars(f"{titular_25} {idx}")
-            used_titles.add(titular_25.lower())
-            art["titulo_temas_25"] = titular_25
-            url_target = art.get("url_amp") or art.get("url_original", "")
-
-            ws.cell(row=row, column=1, value=idx)                # Col A: RANKING
-            ws.cell(row=row, column=2, value=f"=+LEN(C{row})")  # Col B: CARACTERES
-            ws.cell(row=row, column=3, value=titular_25)         # Col C: TÍTULO (<= 25 chars)
-            
-            cell_url = ws.cell(row=row, column=4, value=url_target) # Col D: URL
-            if url_target:
-                cell_url.hyperlink = url_target
-                cell_url.font = Font(name="Century Gothic", color="0277BD", underline="single", size=10)
-
-            print(f"   Top {idx}: [{len(titular_25)} chars] \"{titular_25}\" -> {url_target[:50]}...")
-
-        # Si hay menos de 8 noticias, limpiar filas sobrantes
-        for idx in range(len(top_8) + 1, 9):
-            row = idx + 2
-            ws.cell(row=row, column=1, value=idx)
-            ws.cell(row=row, column=2, value=f"=+LEN(C{row})")
-            ws.cell(row=row, column=3, value="")
-            ws.cell(row=row, column=4, value="")
+        wb = openpyxl.load_workbook(template_file) if template_file else _new_temas_workbook()
+        base_ws = wb.worksheets[0]
+        for extra in wb.worksheets[1:]:
+            wb.remove(extra)
+        sheets = [base_ws] + [wb.copy_worksheet(base_ws) for _ in rankings[1:]]
+        for ws, ranking in zip(sheets, rankings):
+            ws.title = ranking["medio"][:31]
+            _fill_temas_sheet(ws, ranking)
+        wb.active = 0
 
         wb.save(target_file)
         if base_dir and os.path.abspath(base_dir) != os.path.abspath(dist_dir):
             try:
-                base_target = os.path.join(base_dir, os.path.basename(target_file))
-                shutil.copy2(target_file, base_target)
+                shutil.copy2(target_file, os.path.join(base_dir, os.path.basename(target_file)))
             except Exception:
                 pass
-        print(f"\n[LISTO] Guardado 'TEMAS DEL DÍA.xlsx' con el Top 8 de noticias.")
+        resumen = ", ".join(f"{r['medio']} ({len(r['items'])})" for r in rankings)
+        print(f"\n[LISTO] Guardado 'TEMAS DEL DÍA.xlsx' con el Top {TEMAS_TOTAL} de: {resumen}.")
         return target_file
     except PermissionError:
         print("\n[ERROR CRÍTICO] 'TEMAS DEL DÍA.xlsx' en dist está abierto en Excel. Ciérrelo para actualizar.")
@@ -928,25 +1310,21 @@ def is_subscriber_only(article_url: str) -> bool:
 # ─────────────────────────────────────────────
 
 
-def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False) -> dict | None:
-    """Extrae el primer articulo valido de un feed RSS (el mas reciente).
-    Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
-    print(f"\n>> [{label}] Buscando en {feed_url}")
+def _parse_feed_items(feed_url: str) -> tuple[list[dict], str | None]:
+    """Descarga un feed RSS y devuelve (items normalizados del más reciente al más antiguo, error).
+    El error es un texto corto si el feed no se pudo leer; en ese caso la lista viene vacía."""
     resp = _request_with_retry(feed_url)
     if resp is None:
-        print(f"   [!] Omitido (No accesible o no existe el feed).")
-        return None
+        return [], "Omitido (No accesible o no existe el feed)."
 
     try:
         root = ET.fromstring(resp.content)
-    except ET.ParseError as exc:
-        print(f"   [!] XML invalido.")
-        return None
+    except ET.ParseError:
+        return [], "XML invalido."
 
     items = root.findall(".//item")
     if not items:
-        print(f"   [!] Feed vacío.")
-        return None
+        return [], "Feed vacío."
 
     def _get_text(element) -> str:
         if element is not None and isinstance(element.text, str):
@@ -995,6 +1373,34 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
 
     # Ordenar chronológicamente descendente para asegurar que el primero es el más reciente
     parsed_items.sort(key=lambda x: x["timestamp"], reverse=True)
+    return parsed_items, None
+
+
+def _noise_reason(item_data: dict) -> str | None:
+    """Devuelve el motivo si el ítem no es una nota publicable (opinión, video, podcast, galería...)."""
+    cat_check = str(item_data.get("cat_raw", "") or "").lower()
+    url_check = str(item_data.get("art_url", "") or "").lower()
+    titulo_check = str(item_data.get("titulo_raw", "") or "").lower()
+
+    if "opinion" in cat_check or "opinión" in cat_check or "/opinion/" in url_check:
+        return "Opinión"
+    if "/video/" in url_check or "/videos/" in url_check:
+        return "Video"
+    if "/podcast/" in url_check or "/podcasts/" in url_check:
+        return "Podcast"
+    if re.match(r'^(video|fotos|galería|podcast|en vivo|en directo)\s*[:\-]', titulo_check):
+        return "formato no válido"
+    return None
+
+
+def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False) -> dict | None:
+    """Extrae el primer articulo valido de un feed RSS (el mas reciente).
+    Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
+    print(f"\n>> [{label}] Buscando en {feed_url}")
+    parsed_items, error = _parse_feed_items(feed_url)
+    if error:
+        print(f"   [!] {error}")
+        return None
 
     for item_data in parsed_items:
         art_url = item_data["art_url"]
@@ -1003,30 +1409,10 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             continue
 
         # Bug 6 fix: filtrar opinión, videos y podcasts en AMBOS medios
-        cat_check = str(item_data.get("cat_raw", "") or "").lower()
-        url_check = str(art_url or "").lower()
-        titulo_check = str(item_data.get("titulo_raw", "") or "").lower()
-
-        # Filtrar contenido de opinión
-        if "opinion" in cat_check or "opinión" in cat_check or "/opinion/" in url_check:
+        noise = _noise_reason(item_data)
+        if noise:
             seen_urls.add(art_url)
-            print(f"   [!] Omitido (Opinión): {item_data['titulo_raw'][:60]}")
-            continue
-
-        # Filtrar videos y podcasts
-        if "/video/" in url_check or "/videos/" in url_check:
-            seen_urls.add(art_url)
-            print(f"   [!] Omitido (Video): {item_data['titulo_raw'][:60]}")
-            continue
-        if "/podcast/" in url_check or "/podcasts/" in url_check:
-            seen_urls.add(art_url)
-            print(f"   [!] Omitido (Podcast): {item_data['titulo_raw'][:60]}")
-            continue
-
-        # Filtrar por prefijo en el título (videos, fotos, galería, etc.) — ya cubiertos en PREFIX_NOISE
-        if re.match(r'^(video|fotos|galería|podcast|en vivo|en directo)\s*[:\-]', titulo_check):
-            seen_urls.add(art_url)
-            print(f"   [!] Omitido (formato no válido): {item_data['titulo_raw'][:60]}")
+            print(f"   [!] Omitido ({noise}): {item_data['titulo_raw'][:60]}")
             continue
 
         # Inspeccionar artículo para paywall y para extraer fecha exacta de publicación original
@@ -1362,11 +1748,15 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
     if not get_groq_api_key():
         print("\n[!] No se encontró GROQ_API_KEY — los titulares se generarán en MODO HEURÍSTICO (sin IA).")
 
+    temas_media = [m for m in ("El Tiempo", "Portafolio") if m in selected_sources] if run_temas else []
+    TEMAS_STEPS = 3  # reunir notas, ranking, verificación
+
     total_tasks = 0
-    if run_el_tiempo:
+    if run_flowcards and run_el_tiempo:
         total_tasks += sum(len(config["feeds"]) for config in SITES.values())
-    if run_portafolio:
+    if run_flowcards and run_portafolio:
         total_tasks += len(PORTAFOLIO_CONFIG.get("feeds_grouped", {}))
+    total_tasks += TEMAS_STEPS * len(temas_media)
     if total_tasks == 0:
         print(f"\n[!] No se seleccionó ningún medio para procesar.")
         return {"El Tiempo": [], "Portafolio": [], "top": []}
@@ -1389,7 +1779,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
             pass
 
     articles = []
-    if run_el_tiempo:
+    if run_flowcards and run_el_tiempo:
         for site_name, config in SITES.items():
             print(f"\n\n--- INICIANDO EXTRACCIÓN PARA: {site_name} ---")
             out_path = os.path.join(dist_dir, config["output_file"])
@@ -1434,7 +1824,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
                 print(f"\n[!] No se encontró artículos aptos para {site_name}.")
 
     p_articles = []
-    if run_portafolio:
+    if run_flowcards and run_portafolio:
         print(f"\n\n--- INICIANDO EXTRACCIÓN PARA: Portafolio ---")
         p_config = PORTAFOLIO_CONFIG
         p_out_path = os.path.join(dist_dir, str(p_config["output_file"]))
@@ -1464,33 +1854,43 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
         else:
             print(f"\n[!] No se encontraron artículos aptos para Portafolio.")
 
+    # El historial solo registra URLs usadas en Flowcards; Temas del Día no lo consume.
+    if run_flowcards:
+        try:
+            with open(history_file, "w", encoding="utf-8") as f:
+                json.dump(list(global_seen_urls), f, indent=4)
+        except Exception as e:
+            print(f"\n[!] No se pudo guardar el historial: {e}")
+
+    # Temas del Día: ranking propio por medio, comparando TODAS las notas del día (8 puestos por medio).
+    top_8 = []
+    temas_por_medio: dict[str, list] = {}
+    if temas_media:
+        print(f"\n--- PROCESANDO TEMAS DEL DÍA (Top {TEMAS_TOTAL} por medio con análisis comparativo) ---")
+        rankings = []
+        progress = {"done": current_task}
+        for medio in temas_media:
+            def _step(medio=medio):
+                progress["done"] += 1
+                pct = min(99, int((progress["done"] / total_tasks) * 100))
+                print(f"Espere un momento, armando Temas del Día - {medio} ({pct}%)")
+            ranking = select_temas_del_dia(medio, on_step=_step)
+            rankings.append(ranking)
+            temas_por_medio[medio] = ranking["items"]
+            if ranking["items"]:
+                print(f"\n   CRITERIO DEL DÍA ({medio}): {ranking['criterio']}")
+                for art in ranking["items"]:
+                    print(f"   #{art['ranking']} [{len(art['titulo_temas_25'])} chars] \"{art['titulo_temas_25']}\" "
+                          f"({', '.join(art['secciones'])} · {art['hora']}) -> {art['motivo_ranking']}")
+            top_8.extend(ranking["items"])
+        export_temas_del_dia(rankings, dist_dir)
+
     print(f"\nEspere un momento, finalizando proceso. (100%)")
 
-    try:
-        with open(history_file, "w", encoding="utf-8") as f:
-            json.dump(list(global_seen_urls), f, indent=4)
-    except Exception as e:
-        print(f"\n[!] No se pudo guardar el historial: {e}")
-
-    # Bug 5 fix: export_temas_del_dia se ejecuta INDEPENDIENTEMENTE del medio seleccionado.
-    # Toma los artículos de El Tiempo si existen, o los de Portafolio como fallback.
-    top_8 = []
-    if run_temas:
-        all_articles_for_temas = articles if articles else p_articles
-        if all_articles_for_temas:
-            export_temas_del_dia(all_articles_for_temas, dist_dir)
-            top_8 = sorted(
-                all_articles_for_temas,
-                key=lambda x: (x.get("seo_score", 0), x.get("timestamp", 0)),
-                reverse=True
-            )[:8]
-        else:
-            print("\n[!] No hay artículos disponibles para generar Temas del Día.")
-
     return {
-        "El Tiempo": articles if run_el_tiempo else [],
-        "Portafolio": p_articles if run_portafolio else [],
-        "top": top_8
+        "El Tiempo": (articles if run_flowcards else temas_por_medio.get("El Tiempo", [])) if run_el_tiempo else [],
+        "Portafolio": (p_articles if run_flowcards else temas_por_medio.get("Portafolio", [])) if run_portafolio else [],
+        "top": top_8,
     }
 
 import threading

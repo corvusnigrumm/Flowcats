@@ -1,0 +1,5 @@
+# App de escritorio (Flowcats.exe). Render solo usa requirements.txt
+-r requirements.txt
+customtkinter>=5.2.0
+Pillow>=10.0.0
+pyinstaller>=6.0

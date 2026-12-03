@@ -102,7 +102,7 @@ class LogRedirector:
                 elif "INICIANDO EXTRACCIÓN PARA: Portafolio" in msg_str or "INICIANDO EXTRACCION PARA: Portafolio" in msg_str:
                     execution_state["status"] = "Extrayendo grupos económicos de Portafolio..."
                 elif "PROCESANDO TEMAS DEL DÍA" in msg_str:
-                    execution_state["status"] = "Generando Temas del Día (Top 8 <= 25c con Groq openai/gpt-oss-120b)..."
+                    execution_state["status"] = "Comparando las notas del día para armar el Top 8 de Temas del Día..."
                 elif "Archivo El Tiempo.xlsx generado" in msg_str:
                     execution_state["status"] = "Empaquetando El Tiempo.xlsx..."
                 elif "Archivo Portafolio.xlsx generado" in msg_str:
@@ -143,6 +143,9 @@ def format_article_topic(art: dict, source_name: str) -> dict:
     fecha = str(art.get("fecha") or "").strip()
     hora = str(art.get("hora") or "").strip()
     url = str(art.get("url_original") or art.get("art_url") or "").strip()
+    secciones = art.get("secciones") or []
+    if secciones:
+        category = ", ".join(secciones).upper()
     return {
         "t": title,
         "c": category,
@@ -151,7 +154,9 @@ def format_article_topic(art: dict, source_name: str) -> dict:
         "s": medio_src,
         "d": fecha,
         "hr": hora,
-        "u": url
+        "u": url,
+        "r": art.get("ranking"),                         # puesto en Temas del Día (None en Flowcards)
+        "why": str(art.get("motivo_ranking") or "").strip(),  # por qué ocupa ese puesto
     }
 
 
@@ -852,6 +857,8 @@ button{font-family:inherit}
 .heat{width:64px;height:4px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden}
 .heat i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--emerald),var(--spring))}
 .heat-num{font-family:var(--mono);font-size:10px;color:var(--spring);font-weight:700}
+.topic-why{margin:8px 0 0;font-size:12.5px;line-height:1.5;color:#8A99B2;max-width:72ch}
+.topic-why b{color:#C9D3E3;font-weight:600}
 .topic-keys{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
 .topic-keys span{font-family:var(--mono);font-size:10px;color:#5B6B84}
 .topics-empty{
@@ -1451,8 +1458,9 @@ const Topics = (() => {
       const titleHtml = t.u
         ? `<a href="${escapeHtml(t.u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t.t)}</a>`
         : escapeHtml(t.t);
+      const why = t.why ? `<p class="topic-why"><b>Por qué va de ${escapeHtml(String(t.r || i + 1))}°:</b> ${escapeHtml(t.why)}</p>` : '';
       return `<li class="topic-row" style="--d:${i * 70}ms">
-        <span class="topic-rank">${pad2(i + 1)}</span>
+        <span class="topic-rank">${pad2(t.r || i + 1)}</span>
         <div class="topic-main">
           <h4 class="topic-title">${titleHtml}</h4>
           <div class="topic-meta">
@@ -1462,6 +1470,7 @@ const Topics = (() => {
             <span class="heat"><i style="width:${Math.min(100, t.h || 0)}%"></i></span>
             <span class="heat-num">${t.h || 0}</span>
           </div>
+          ${why}
           ${keys ? `<div class="topic-keys">${keys}</div>` : ''}
         </div>
       </li>`;

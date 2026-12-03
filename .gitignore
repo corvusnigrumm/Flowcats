@@ -13,3 +13,15 @@ desktop.ini
 .vscode/
 .idea/
 marfeel_session.json
+
+# Builds y ejecutables
+dist_actualizado/
+*.exe
+
+# Excel generados por la automatización (la plantilla TEMAS DEL DÍA.xlsx sí se versiona)
+/El Tiempo.xlsx
+/Portafolio.xlsx
+*_backup.xlsx
+
+# Borradores y duplicados
+Untitled-*.html
