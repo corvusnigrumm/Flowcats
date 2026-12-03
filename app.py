@@ -4,7 +4,7 @@ Flowcats v2.0 · Servidor Web para Render y Plataformas Cloud / Local
 Mesa de Redacción Automatizada:
 - Procesos separados e independientes: Flowcards SEO (máx 3 palabras) y Temas del Día (Top 8 <= 25c).
 - Selección flexible de medios: El Tiempo y/o Portafolio.
-- IA Groq con modelo openai/gpt-oss-120b para titulares periodísticos de alto impacto.
+- IA Groq (modelo configurable con GROQ_MODEL, por defecto qwen/qwen3.8-27b) para titulares periodísticos de alto impacto.
 - Módulo Anti-Sleep Guard integrado para Render Cloud.
 - Descarga directa e individual de libros Excel.
 """
@@ -32,6 +32,7 @@ if BASE_DIR not in sys.path:
 from automatizacion_santamaria import (
     run_scraper_selected,
     get_groq_api_key,
+    GROQ_MODEL,
     export_temas_del_dia
 )
 
@@ -179,7 +180,7 @@ def background_scraper_task(selected_sources: List[str], process_type: str, incl
             "=== INICIANDO PROCESO EN FLOWCATS WEB ===",
             f"[*] Modo de proceso: {process_type.upper()} ({'Flowcards (máx 3 palabras)' if run_flowcards else ''}{' + ' if run_flowcards and run_temas else ''}{'Temas del Día (<= 25 chars)' if run_temas else ''})",
             f"[*] Fuentes seleccionadas: {', '.join(selected_sources)}",
-            f"[*] Motor IA: Groq (openai/gpt-oss-120b) · {'Conectado' if get_groq_api_key() else 'Modo heurístico'}",
+            f"[*] Motor IA: Groq ({GROQ_MODEL}) · {'Conectado' if get_groq_api_key() else 'Modo heurístico'}",
             f"[*] Incluir URLs AMP: {'Sí' if include_amp else 'No'}"
         ]
         execution_state["files_generated"] = []
@@ -341,7 +342,7 @@ def health_check():
 
 @app.get("/", response_class=HTMLResponse)
 def root_page():
-    return HTML_CONTENT
+    return HTML_CONTENT.replace("__GROQ_MODEL__", GROQ_MODEL)
 
 
 # Background self-pinging thread for Render
@@ -956,7 +957,7 @@ button{font-family:inherit}
 <!-- ============ BARRA DE ESTADO ============ -->
 <div class="statusbar">
   <div class="sb-left">
-    <span class="ai-badge groq" id="aiBadge" role="status"><span class="pulse-dot"></span>⚡ Groq AI (Llama 3) Conectado</span>
+    <span class="ai-badge groq" id="aiBadge" role="status"><span class="pulse-dot"></span>⚡ Groq AI (__GROQ_MODEL__) Conectado</span>
     <span class="server-pill" id="serverPill"><span class="dot"></span>CONECTANDO…</span>
   </div>
   <div class="sb-right">
@@ -1041,7 +1042,7 @@ button{font-family:inherit}
         <i class="fa-solid fa-bolt"></i><span>Ejecutar automatización</span>
       </button>
       <p class="run-hint" id="runHint"><i class="fa-solid fa-triangle-exclamation"></i> Selecciona al menos un proceso (Flowcards/Temas) y un medio antes de ejecutar.</p>
-      <p class="etiqueta">— IA: openai/gpt-oss-120b &middot; Flowcards (máx 3 palabras clave) | Temas del Día (máx 25 caracteres).</p>
+      <p class="etiqueta">— IA: Groq · __GROQ_MODEL__ &middot; Flowcards (máx 3 palabras clave) | Temas del Día (máx 25 caracteres).</p>
     </section>
 
     <div class="stack">
@@ -1064,7 +1065,7 @@ button{font-family:inherit}
         <div class="metrics">
           <div class="metric"><span class="lbl">Categorías</span><b id="mCats">0</b></div>
           <div class="metric"><span class="lbl">Archivos</span><b id="mFiles">0</b></div>
-          <div class="metric"><span class="lbl">Motor IA</span><b id="mAi" class="small">Groq · Llama 3</b></div>
+          <div class="metric"><span class="lbl">Motor IA</span><b id="mAi" class="small">Groq · __GROQ_MODEL__</b></div>
         </div>
 
         <div class="stepper" aria-hidden="true">
@@ -1125,7 +1126,7 @@ button{font-family:inherit}
 
 <footer class="footer">
   <p class="f-quote">“Escrito a máquina, olfateado por un gato.” — la primera regla de la casa.</p>
-  <p class="f-meta"><b>Flowcats v2.0</b> · FastAPI ⚡ Render · Groq Llama 3 · © 2026 — Automatización editorial SEO</p>
+  <p class="f-meta"><b>Flowcats v2.0</b> · FastAPI ⚡ Render · Groq __GROQ_MODEL__ · © 2026 — Automatización editorial SEO</p>
 </footer>
 
 <!-- Toasts -->
@@ -1313,7 +1314,7 @@ const MockServer = (() => {
     const ev = [];
 
     ev.push({ log:'=== INICIANDO PROCESO EN RENDER WEB ===', p:2, action:'Inicializando workers en la nube...', wait:rand(350,550) });
-    ev.push({ log:'[*] Autenticando con Groq Cloud (Llama 3 70B)...', p:4, wait:rand(380,620) });
+    ev.push({ log:'[*] Autenticando con Groq Cloud (__GROQ_MODEL__)...', p:4, wait:rand(380,620) });
     ev.push({ log: snap.groq_active ? '[✓] LLM verificado · groq_active=true' : '[!] Groq no disponible · fallback a motor heurístico',
               p:6, action:'Motor IA verificado', wait:rand(300,520) });
 
@@ -1413,7 +1414,7 @@ const Ticker = (() => {
   function set(items){
     const arr = (items && items.length) ? items : [
       { c:'SISTEMA', t:'En espera de la primera extracción — el radar editorial se llenará solo' },
-      { c:'FLOWCATS', t:'FastAPI · Render · Groq Llama 3 · v2.0 Web' },
+      { c:'FLOWCATS', t:'FastAPI · Render · Groq __GROQ_MODEL__ · v2.0 Web' },
     ];
     const html = arr.map(it =>
       `<span class="tk"><b>${escapeHtml(it.c)}</b>${escapeHtml(it.t)}<span class="tk-dot">◆</span></span>`).join('');
@@ -1533,8 +1534,8 @@ function updateServerPill(){
 function updateAiBadge(active){
   if (active){
     els.aiBadge.className = 'ai-badge groq';
-    els.aiBadge.innerHTML = '<span class="pulse-dot"></span>⚡ Groq AI (Llama 3) Conectado';
-    els.mAi.textContent = 'Groq · Llama 3';
+    els.aiBadge.innerHTML = '<span class="pulse-dot"></span>⚡ Groq AI (__GROQ_MODEL__) Conectado';
+    els.mAi.textContent = 'Groq · __GROQ_MODEL__';
   } else {
     els.aiBadge.className = 'ai-badge heur';
     els.aiBadge.innerHTML = '<span class="pulse-dot amber"></span>⚙️ Modo Heurístico';

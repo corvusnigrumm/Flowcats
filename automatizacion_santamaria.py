@@ -443,7 +443,12 @@ def load_dotenv_simple():
 load_dotenv_simple()
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "openai/gpt-oss-120b"
+# Modelo principal de Groq para titulares y ranking de Temas del Día. Se puede cambiar sin tocar
+# código con la variable GROQ_MODEL (en .env o en Render). Si falla, se prueban los de respaldo.
+GROQ_MODEL = (os.environ.get("GROQ_MODEL") or "qwen/qwen3.8-27b").strip()
+GROQ_FALLBACK_MODELS = [GROQ_MODEL] + [
+    m for m in ("qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b") if m != GROQ_MODEL
+]
 GROQ_TIMEOUT = 25
 
 def get_groq_api_key() -> str:
@@ -494,14 +499,7 @@ def analyze_with_groq(article: dict) -> dict | None:
         from groq import Groq
         client = Groq(api_key=api_key)
         
-        models_to_try = [
-            "openai/gpt-oss-120b",
-            "openai/gpt-oss-20b",
-            "qwen/qwen3.8-27b",
-            "qwen/qwen3.6-27b"
-        ]
-        
-        for m in models_to_try:
+        for m in GROQ_FALLBACK_MODELS:
             try:
                 chat_completion = client.chat.completions.create(
                     model=m,
@@ -614,7 +612,7 @@ def generate_temas_del_dia_headline(article: dict) -> str:
         try:
             from groq import Groq
             client = Groq(api_key=api_key)
-            for m in ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "qwen/qwen3.6-27b"]:
+            for m in GROQ_FALLBACK_MODELS:
                 try:
                     resp = client.chat.completions.create(
                         model=m,
@@ -673,7 +671,6 @@ TEMAS_SHORTLIST = 14         # Mínimo de candidatas: si hoy hay menos, se compl
 TEMAS_MAX_CANDIDATES = 70    # Tope de notas que entran al análisis comparativo
 TEMAS_MAX_PER_SECTION = 2    # Variedad de secciones en el modo heurístico
 TEMAS_FIRST_ROW = 3          # La plantilla deja filas 1-2 para título y encabezados
-GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "qwen/qwen3.6-27b"]
 
 # Nombre legible de cada feed de Portafolio: el ranking compara entre secciones reales,
 # no entre los grupos de Flowcards.
@@ -900,7 +897,7 @@ Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lis
             "idx": idx,
             "puntaje": max(0, min(100, _to_int(entry.get("puntaje"), 0))),
             "titular_25": str(entry.get("titular_25", "") or "").strip(),
-            "motivo": _plain_text(entry.get("motivo", ""), 320),
+            "motivo": _plain_text(entry.get("motivo", ""), 600),
         })
     if not picked:
         print(f"   [!] El ranking de la IA para {medio} no traía ids válidos; se usa el heurístico.")
@@ -2037,7 +2034,7 @@ class FlowcatsApp(_BaseAppClass):
         # Badge de Estado IA
         self.ai_badge = ctk.CTkLabel(
             self.header_frame,
-            text="⚡ Groq AI (gpt-oss-120b) Activo",
+            text=f"⚡ Groq AI ({GROQ_MODEL.split('/')[-1]}) Activo",
             font=("Consolas", 11, "bold"),
             text_color="#6EE7B7",
             fg_color="#064E3B",
@@ -2332,7 +2329,7 @@ class FlowcatsApp(_BaseAppClass):
     def refresh_analysis_status(self):
         if get_groq_api_key():
             self.ai_badge.configure(
-                text="⚡ Groq AI (gpt-oss-120b) Activo",
+                text=f"⚡ Groq AI ({GROQ_MODEL.split('/')[-1]}) Activo",
                 fg_color="#064E3B",
                 text_color="#6EE7B7"
             )
