@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#E8ECEF">
+<title>Flowcats · Mesa de edición</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%2318222D'/><path d='M8 23V9h11M8 16h8' stroke='%23FFE14D' stroke-width='3.4' fill='none' stroke-linecap='round'/></svg>">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/archivo@5/wdth.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/source-serif-4@5/index.css">
+<style>
+/* Flowcats 4 — mesa de edición.
+   Papel de prueba de imprenta, lápiz azul de corrector, resaltador para el podio.
+   La pieza protagonista es la regla de 25 casillas bajo cada titular. */
+:root{
+  --paper:#E8ECEF;
+  --sheet:#FAFBFC;
+  --ink:#18222D;
+  --ink-2:#4A5866;
+  --ink-3:#7A8794;
+  --rule:#C9D1D8;
+  --pencil:#1D5FC2;
+  --pencil-wash:#DCE7F7;
+  --marker:#FFE14D;
+  --proof:#C4342C;
+  --ok:#2F7D4F;
+  --sans:'Archivo Variable','Archivo','Arial Narrow',Arial,sans-serif;
+  --serif:'Source Serif 4 Variable','Source Serif 4',Georgia,serif;
+  --log:ui-monospace,'Cascadia Mono',Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{font-family:var(--sans);font-size:15px;line-height:1.45;color:var(--ink);background:var(--paper);min-height:100vh}
+button,input{font:inherit;color:inherit}
+a{color:var(--pencil)}
+:focus-visible{outline:2px solid var(--pencil);outline-offset:2px}
+[hidden]{display:none!important}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+/* ── Barra superior ─────────────────────────────── */
+.top{display:flex;align-items:center;gap:20px;padding:14px 28px;border-bottom:1px solid var(--rule);background:var(--sheet)}
+.brand{font-stretch:125%;font-weight:800;font-size:22px;letter-spacing:-.01em}
+.brand small{font-stretch:100%;font-weight:500;font-size:13px;color:var(--ink-3);margin-left:6px;letter-spacing:0}
+.engine{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-2)}
+.engine i{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.engine.off i{background:var(--proof)}
+.today{margin-left:auto;font-size:13px;color:var(--ink-2)}
+
+/* ── Maqueta ───────────────────────────────────── */
+.desk{display:grid;grid-template-columns:300px minmax(0,1fr);min-height:calc(100vh - 57px)}
+.side{padding:24px 24px 40px;border-right:1px solid var(--rule);display:flex;flex-direction:column;gap:26px}
+.board{padding:24px 40px 60px;min-width:0}
+
+/* ── Panel lateral ─────────────────────────────── */
+fieldset{border:none}
+legend,.side h2{font-size:13px;font-weight:650;color:var(--ink-2);margin-bottom:10px}
+.opt{display:grid;grid-template-columns:20px 1fr;gap:2px 10px;padding:9px 0;cursor:pointer}
+.opt + .opt{border-top:1px solid var(--rule)}
+.opt input{width:18px;height:18px;margin-top:2px;accent-color:var(--pencil);cursor:pointer}
+.opt b{font-weight:650;font-size:15px}
+.opt span{grid-column:2;font-size:13px;color:var(--ink-3);line-height:1.35}
+
+.run{
+  width:100%;padding:13px 16px;border:none;border-radius:8px;cursor:pointer;
+  background:var(--pencil);color:#fff;font-weight:700;font-size:15px;text-align:left;
+  }
+.run:hover{background:#174FA3}
+.run:disabled{background:var(--ink-3);cursor:not-allowed}
+.hint{font-size:13px;color:var(--proof);margin-top:8px}
+
+.progress p{font-size:14px}
+.progress .pct{float:right;font-weight:700;font-variant-numeric:tabular-nums}
+.track{height:4px;background:var(--rule);border-radius:2px;margin:10px 0 6px;overflow:hidden}
+.track i{display:block;height:100%;width:0;background:var(--pencil);transition:width .5s ease}
+.progress small{font-size:12.5px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.progress.err p{color:var(--proof)}
+
+.files ul{list-style:none}
+.files li{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--rule)}
+.files li:last-child{border-bottom:1px solid var(--rule)}
+.files li span{flex:1;min-width:0;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.link-btn{background:none;border:none;color:var(--pencil);font-weight:650;font-size:14px;cursor:pointer;padding:2px 0;text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
+.link-btn:hover{text-decoration-thickness:2px}
+.link-btn:disabled{color:var(--ink-3);cursor:wait}
+.files .empty{font-size:13px;color:var(--ink-3)}
+.files .all{margin-top:10px}
+
+details.log summary{font-size:13px;font-weight:650;color:var(--ink-2);cursor:pointer;list-style:none;display:flex;justify-content:space-between}
+details.log summary::-webkit-details-marker{display:none}
+details.log summary::after{content:'Mostrar';font-weight:500;color:var(--pencil)}
+details.log[open] summary::after{content:'Ocultar'}
+.log pre{
+  margin-top:10px;max-height:300px;overflow:auto;padding:10px 12px;border-radius:6px;
+  background:var(--ink);color:#D6DEE6;font-family:var(--log);font-size:11.5px;line-height:1.6;white-space:pre-wrap;word-break:break-word;
+}
+.log pre .e{color:#FF8F86}
+.log pre .w{color:#FFD86B}
+.log-actions{display:flex;gap:16px;margin-top:6px}
+
+/* ── Tablero ───────────────────────────────────── */
+.board-head{display:flex;align-items:flex-end;gap:24px;flex-wrap:wrap;margin-bottom:18px}
+.board-head h1{font-stretch:112%;font-weight:800;font-size:34px;line-height:1;letter-spacing:-.015em}
+.tabs{display:flex;gap:4px;margin-left:auto;background:var(--sheet);border:1px solid var(--rule);border-radius:8px;padding:3px}
+.tabs button{border:none;background:none;padding:7px 12px;border-radius:5px;font-size:14px;font-weight:600;color:var(--ink-2);cursor:pointer}
+.tabs button[aria-selected="true"]{background:var(--ink);color:#fff}
+.tabs button em{font-style:normal;font-weight:500;opacity:.65;margin-left:4px;font-variant-numeric:tabular-nums}
+
+.criterio{font-family:var(--serif);font-size:17px;line-height:1.6;color:var(--ink-2);max-width:68ch;margin-bottom:26px}
+.criterio strong{font-family:var(--sans);font-weight:700;color:var(--ink);margin-right:6px}
+
+/* Tiras del ranking */
+.lineup{list-style:none;display:flex;flex-direction:column;gap:12px}
+.strip{
+  display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:0 22px;align-items:start;
+  background:var(--sheet);border:1px solid var(--rule);border-radius:4px;padding:18px 22px 20px 16px;
+}
+.strip.landing{animation:land .45s cubic-bezier(.2,.8,.2,1) both;animation-delay:var(--d,0ms)}
+@keyframes land{from{opacity:0;transform:translateY(-10px)}}
+.rank{
+  font-stretch:75%;font-weight:800;font-size:44px;line-height:.9;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink-3);
+}
+.rank span{padding:0 3px}
+.strip.podium .rank{color:var(--ink)}
+.strip.podium .rank span{background:linear-gradient(transparent 58%,var(--marker) 58%,var(--marker) 92%,transparent 92%)}
+.headline{font-stretch:75%;font-weight:760;font-size:24px;line-height:1.08;letter-spacing:-.005em}
+.strip.p1{padding-top:24px;padding-bottom:26px}
+.strip.p1 .headline{font-size:40px}
+.strip.p1 .rank{font-size:64px}
+.strip.p2 .headline,.strip.p3 .headline{font-size:31px}
+.strip.p2 .rank,.strip.p3 .rank{font-size:52px}
+
+/* La regla de 25 casillas */
+.measure{display:flex;align-items:center;gap:10px;margin:10px 0 2px}
+.ticks{display:grid;grid-template-columns:repeat(25,1fr);gap:2px;width:min(100%,250px)}
+.ticks i{height:6px;background:var(--rule);border-radius:1px}
+.ticks i.on{background:var(--pencil)}
+.measure.over .ticks i.on{background:var(--proof)}
+.measure small{font-size:12px;color:var(--ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.measure.over small{color:var(--proof);font-weight:650}
+
+.orig{font-size:14px;color:var(--ink-2);margin-top:8px;max-width:75ch}
+.meta{font-size:13px;color:var(--ink-3);margin-top:4px}
+.why{font-family:var(--serif);font-size:15.5px;line-height:1.6;margin-top:12px;max-width:70ch;padding-left:14px;border-left:2px solid var(--pencil)}
+.open{font-size:14px;font-weight:650;white-space:nowrap;padding-top:4px;text-underline-offset:3px}
+
+/* Flowcards: tabla */
+.fc-wrap{background:var(--sheet);border:1px solid var(--rule);border-radius:4px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-size:13px;font-weight:650;color:var(--ink-2);padding:12px 16px;border-bottom:1px solid var(--rule)}
+td{padding:12px 16px;border-bottom:1px solid var(--rule);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td.fc-title{font-stretch:80%;font-weight:720;font-size:18px;line-height:1.15}
+td.fc-title div{font-stretch:100%;font-weight:400;font-size:13px;color:var(--ink-3);margin-top:4px}
+td.when{white-space:nowrap;color:var(--ink-2);font-variant-numeric:tabular-nums}
+
+.blank{
+  background:var(--sheet);border:1px dashed var(--ink-3);border-radius:4px;padding:44px 32px;max-width:640px;
+}
+.blank h2{font-stretch:100%;font-weight:700;font-size:20px;margin-bottom:6px}
+.blank p{font-family:var(--serif);font-size:16px;line-height:1.6;color:var(--ink-2)}
+
+/* Avisos */
+.notice{
+  position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:10;
+  background:var(--ink);color:#fff;padding:11px 18px;border-radius:8px;font-size:14px;
+  box-shadow:0 6px 24px rgba(24,34,45,.25);max-width:min(560px,92vw);
+}
+.notice.err{background:var(--proof)}
+
+.foot{font-size:12.5px;color:var(--ink-3);margin-top:auto}
+
+@media (max-width:960px){
+  .desk{grid-template-columns:1fr}
+  .side{border-right:none;border-bottom:1px solid var(--rule)}
+  .board{padding:24px 20px 60px}
+}
+@media (max-width:600px){
+  .top{padding:12px 16px;flex-wrap:wrap;gap:8px 16px}
+  .today{margin-left:0;width:100%}
+  .side{padding:20px 16px 28px}
+  .board{padding:20px 12px 48px}
+  .board-head h1{font-size:28px}
+  .tabs{margin-left:0;width:100%}
+  .tabs button{flex:1;padding:7px 6px;font-size:13px}
+  .strip{grid-template-columns:40px minmax(0,1fr);padding:14px 14px 16px 10px;gap:0 12px}
+  .open{grid-column:2;padding-top:10px}
+  .rank,.strip.p2 .rank,.strip.p3 .rank{font-size:34px}
+  .strip.p1 .rank{font-size:42px}
+  .strip.p1 .headline{font-size:30px}
+  .strip.p2 .headline,.strip.p3 .headline{font-size:25px}
+}
+@media (prefers-reduced-motion:reduce){
+  .strip.landing{animation:none}
+  .track i{transition:none}
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">Flowcats<small>versión 4</small></div>
+  <div class="engine" id="engine"><i></i><span>Conectando…</span></div>
+  <div class="today" id="today"></div>
+</header>
+
+<div class="desk">
+  <aside class="side">
+    <fieldset>
+      <legend>Qué generar</legend>
+      <label class="opt"><input type="checkbox" id="optTemas" checked><b>Temas del Día</b><span>Ocho titulares de hasta 25 caracteres por medio, ordenados por importancia y con el motivo de cada puesto.</span></label>
+      <label class="opt"><input type="checkbox" id="optFlow" checked><b>Flowcards</b><span>La nota más reciente de cada sección, con un título de máximo cinco palabras.</span></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Medios</legend>
+      <label class="opt"><input type="checkbox" id="srcET" value="El Tiempo" checked><b>El Tiempo</b><span>22 secciones. Las notas exclusivas para suscriptores quedan fuera.</span></label>
+      <label class="opt"><input type="checkbox" id="srcPF" value="Portafolio" checked><b>Portafolio</b><span>5 grupos de economía y negocios.</span></label>
+    </fieldset>
+
+    <div>
+      <button class="run" id="runBtn" title="Atajo: Ctrl + Enter"><span id="runLabel">Generar</span></button>
+      <p class="hint" id="runHint" hidden></p>
+    </div>
+
+    <div class="progress" id="progress" hidden>
+      <p><span class="pct" id="pct">0 %</span><span id="statusText">Preparando…</span></p>
+      <div class="track"><i id="bar"></i></div>
+      <small id="elapsed"></small>
+    </div>
+
+    <section class="files">
+      <h2>Archivos</h2>
+      <ul id="fileList"></ul>
+      <p class="empty" id="filesEmpty">Aparecen aquí cuando termina una corrida.</p>
+      <button class="link-btn all" id="downloadAll" hidden>Descargar todos</button>
+    </section>
+
+    <details class="log" id="logBox">
+      <summary>Registro del proceso</summary>
+      <pre id="logText"></pre>
+      <div class="log-actions">
+        <button class="link-btn" id="copyLog">Copiar registro</button>
+      </div>
+    </details>
+
+    <p class="foot">Groq <span data-model>__GROQ_MODEL__</span>. Los archivos se guardan en el servidor hasta la siguiente corrida.</p>
+  </aside>
+
+  <main class="board">
+    <div class="board-head">
+      <h1 id="boardTitle">Temas del Día</h1>
+      <div class="tabs" role="tablist" id="tabs">
+        <button role="tab" data-tab="El Tiempo" aria-selected="true">El Tiempo<em>0</em></button>
+        <button role="tab" data-tab="Portafolio" aria-selected="false">Portafolio<em>0</em></button>
+        <button role="tab" data-tab="flowcards" aria-selected="false">Flowcards<em>0</em></button>
+      </div>
+    </div>
+    <p class="criterio" id="criterio" hidden></p>
+    <div id="boardBody"></div>
+  </main>
+</div>
+
+<div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const DEMO = new URLSearchParams(location.search).has('demo');
+const POLL_MS = 1200;
+const MONTHS = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+
+const state = {
+  running:false, startedAt:null, timer:null, poll:null, lastSig:'',
+  topics:{ 'El Tiempo':[], 'Portafolio':[], flowcards:[], criterio:{} },
+  tab:'El Tiempo', userPickedTab:false, files:[], animateNext:false,
+};
+
+/* ── Utilidades de presentación ── */
+function niceDate(d, hr){
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || '');
+  const day = m ? `${+m[3]} ${MONTHS[+m[2] - 1]}` : (d || '');
+  const time = (hr || '').replace(/\s?AM$/i, ' a. m.').replace(/\s?PM$/i, ' p. m.');
+  return [day, time].filter(Boolean).join(', ');
+}
+function notify(msg, isErr){
+  const n = $('#notice');
+  n.textContent = msg; n.className = 'notice' + (isErr ? ' err' : ''); n.hidden = false;
+  clearTimeout(notify.t); notify.t = setTimeout(() => { n.hidden = true; }, 4200);
+}
+function selection(){
+  const sources = [$('#srcET'), $('#srcPF')].filter(x => x.checked).map(x => x.value);
+  const temas = $('#optTemas').checked, flow = $('#optFlow').checked;
+  return { sources, temas, flow, process: temas && flow ? 'both' : temas ? 'temas_del_dia' : 'flowcards' };
+}
+function syncRunButton(){
+  if (state.running) return;
+  const s = selection();
+  const what = [s.temas && 'Temas del Día', s.flow && 'Flowcards'].filter(Boolean);
+  const ok = s.sources.length && what.length;
+  $('#runBtn').disabled = !ok;
+  $('#runLabel').textContent = ok ? `Generar ${what.join(' y ')}` : 'Generar';
+  const hint = !what.length ? 'Marca al menos una opción en «Qué generar».' : !s.sources.length ? 'Marca al menos un medio.' : '';
+  $('#runHint').textContent = hint; $('#runHint').hidden = !hint;
+}
+
+/* ── Tablero ── */
+function measure(text){
+  const n = [...(text || '')].length, over = n > 25;
+  const ticks = Array.from({ length:25 }, (_, i) => `<i${i < n ? ' class="on"' : ''}></i>`).join('');
+  return `<div class="measure${over ? ' over' : ''}" title="Límite de Temas del Día: 25 caracteres">
+    <div class="ticks" aria-hidden="true">${ticks}</div><small>${n} de 25 caracteres</small></div>`;
+}
+function stripHTML(t, i){
+  const pos = Number(t.r) || i + 1;
+  const cls = `strip p${pos}${pos <= 3 ? ' podium' : ''}${state.animateNext ? ' landing' : ''}`;
+  const orig = t.o && t.o !== t.t ? `<p class="orig">${esc(t.o)}</p>` : '';
+  const meta = [t.c && t.c.charAt(0) + t.c.slice(1).toLowerCase(), niceDate(t.d, t.hr)].filter(Boolean).join(', ');
+  return `<li class="${cls}" style="--d:${i * 70}ms">
+    <div class="rank"><span>${pos}</span></div>
+    <div>
+      <h3 class="headline">${esc(t.t)}</h3>
+      ${measure(t.t)}
+      ${orig}
+      <p class="meta">${esc(meta)}</p>
+      ${t.why ? `<p class="why">${esc(t.why)}</p>` : ''}
+    </div>
+    ${t.u ? `<a class="open" href="${esc(t.u)}" target="_blank" rel="noopener noreferrer">Abrir nota</a>` : '<span></span>'}
+  </li>`;
+}
+function flowTable(list){
+  const rows = list.map(t => `<tr>
+    <td>${esc(t.c ? t.c.charAt(0) + t.c.slice(1).toLowerCase() : '')}</td>
+    <td class="fc-title">${esc(t.t)}${t.o && t.o !== t.t ? `<div>${esc(t.o)}</div>` : ''}</td>
+    <td>${esc(t.s || '')}</td>
+    <td class="when">${esc(niceDate(t.d, t.hr))}</td>
+    <td>${t.u ? `<a href="${esc(t.u)}" target="_blank" rel="noopener noreferrer">Abrir</a>` : ''}</td>
+  </tr>`).join('');
+  return `<div class="fc-wrap"><table>
+    <thead><tr><th>Sección</th><th>Flowcard</th><th>Medio</th><th>Publicada</th><th><span class="sr">Enlace</span></th></tr></thead>
+    <tbody>${rows}</tbody></table></div>`;
+}
+function blank(){
+  const flow = state.tab === 'flowcards';
+  if (state.running){
+    return `<div class="blank"><h2>Armando el ${flow ? 'listado' : 'ranking'}…</h2>
+      <p>${flow ? 'Las Flowcards' : `Los ocho Temas del Día de ${esc(state.tab)}`} aparecen aquí cuando termine la corrida. Puedes seguir el avance en el panel de la izquierda.</p></div>`;
+  }
+  return `<div class="blank"><h2>${flow ? 'Todavía no hay Flowcards' : `Todavía no hay ranking de ${esc(state.tab)}`}</h2>
+    <p>Elige qué generar y los medios en el panel de la izquierda y pulsa «Generar». ${flow
+      ? 'Verás la nota elegida en cada sección.'
+      : 'Verás los ocho temas, del más importante al menos importante, con el motivo de cada puesto.'}</p></div>`;
+}
+function renderBoard(){
+  const t = state.topics, tab = state.tab;
+  document.querySelectorAll('#tabs button').forEach(b => {
+    const key = b.dataset.tab;
+    b.setAttribute('aria-selected', String(key === tab));
+    b.querySelector('em').textContent = (t[key] || []).length;
+  });
+  $('#boardTitle').textContent = tab === 'flowcards' ? 'Flowcards' : 'Temas del Día';
+  const crit = tab !== 'flowcards' ? (t.criterio || {})[tab] : '';
+  $('#criterio').hidden = !crit;
+  $('#criterio').innerHTML = crit ? `<strong>Criterio de hoy.</strong>${esc(crit)}` : '';
+  const list = t[tab] || [];
+  $('#boardBody').innerHTML = !list.length ? blank()
+    : tab === 'flowcards' ? flowTable(list)
+    : `<ol class="lineup">${list.map(stripHTML).join('')}</ol>`;
+  state.animateNext = false;
+}
+
+/* ── Panel lateral ── */
+function renderFiles(){
+  const files = state.files;
+  $('#fileList').innerHTML = files.map(f =>
+    `<li><span>${esc(f)}</span><button class="link-btn" data-file="${esc(f)}">Descargar</button></li>`).join('');
+  $('#filesEmpty').hidden = files.length > 0;
+  $('#downloadAll').hidden = files.length < 2;
+}
+function renderLog(lines){
+  const pre = $('#logText');
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+  pre.innerHTML = lines.map(l => {
+    const cls = /\[ERROR|ERROR CR|Traceback/i.test(l) ? 'e' : /^\s*\[!\]/.test(l) ? 'w' : '';
+    return cls ? `<span class="${cls}">${esc(l)}</span>` : esc(l);
+  }).join('\n');
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+function tickElapsed(done){
+  if (!state.startedAt) return;
+  const s = Math.floor((Date.now() - state.startedAt) / 1000);
+  $('#elapsed').textContent = `${done ? 'Tardó' : 'Lleva'} ${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`;
+}
+function setRunning(on){
+  state.running = on;
+  ['#optTemas', '#optFlow', '#srcET', '#srcPF'].forEach(s => { $(s).disabled = on; });
+  if (on){
+    $('#runBtn').disabled = true;
+    $('#runLabel').textContent = 'Generando…';
+    $('#progress').hidden = false; $('#progress').classList.remove('err');
+    state.startedAt = state.startedAt || Date.now();
+    clearInterval(state.timer); state.timer = setInterval(tickElapsed, 1000); tickElapsed();
+  } else {
+    clearInterval(state.timer);
+    tickElapsed(true);
+    state.startedAt = null;
+    syncRunButton();
+  }
+}
+
+/* ── Estado del servidor ── */
+function applyStatus(s){
+  const engine = $('#engine');
+  engine.classList.toggle('off', !s.groq_active);
+  engine.querySelector('span').textContent = s.groq_active
+    ? `Groq conectado (${document.querySelector('[data-model]').textContent})`
+    : 'Sin clave de Groq: se ordena por reglas';
+
+  if (s.running && !state.running) setRunning(true);
+  if (s.running || state.running){
+    const pct = Math.max(0, Math.min(100, s.progress || 0));
+    $('#pct').textContent = `${pct} %`;
+    $('#bar').style.width = pct + '%';
+    $('#statusText').textContent = s.status || '';
+  }
+  renderLog(s.logs || []);
+
+  const topics = Object.assign({ 'El Tiempo':[], 'Portafolio':[], flowcards:[], criterio:{} }, s.topics || {});
+  const sig = JSON.stringify([topics['El Tiempo'].length, topics['Portafolio'].length, topics.flowcards.length, topics.criterio]);
+  if (sig !== state.lastSig){
+    state.lastSig = sig;
+    state.topics = topics;
+    if (!state.userPickedTab){
+      state.tab = ['El Tiempo', 'Portafolio', 'flowcards'].find(k => topics[k].length) || state.tab;
+    }
+    state.animateNext = topics[state.tab].length > 0;
+    renderBoard();
+  }
+
+  if (!s.running && state.running){
+    setRunning(false);
+    state.files = s.files || [];
+    renderFiles();
+    const failed = /^Error/i.test(s.status || '');
+    $('#progress').classList.toggle('err', failed);
+    $('#statusText').textContent = failed ? `${s.status}. Revisa el registro del proceso.` : 'Listo. Descarga los archivos aquí abajo.';
+    notify(failed ? 'La corrida falló. El detalle está en el registro del proceso.' : 'Archivos generados', failed);
+    if (failed) $('#logBox').open = true;
+  } else if (!s.running && !state.files.length && (s.files || []).length){
+    state.files = s.files; renderFiles();
+  }
+}
+async function fetchStatus(){
+  if (DEMO) return Demo.status();
+  const r = await fetch('/api/status', { cache:'no-store' });
+  if (!r.ok) throw new Error(`El servidor respondió ${r.status}`);
+  return r.json();
+}
+async function poll(){
+  try { applyStatus(await fetchStatus()); }
+  catch (e){ $('#engine').classList.add('off'); $('#engine').querySelector('span').textContent = 'Sin conexión con el servidor'; }
+  clearTimeout(state.poll);
+  state.poll = setTimeout(poll, state.running ? POLL_MS : POLL_MS * 4);
+}
+
+async function run(){
+  const s = selection();
+  if (!s.sources.length || !(s.temas || s.flow) || state.running) return;
+  const payload = { selected_sources:s.sources, process_type:s.process };
+  try {
+    if (DEMO) Demo.run(payload);
+    else {
+      const r = await fetch('/api/run', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(payload) });
+      if (!r.ok){ const d = await r.json().catch(() => ({})); throw new Error(d.detail || `El servidor respondió ${r.status}`); }
+    }
+  } catch (e){ notify(e.message, true); return; }
+  state.startedAt = Date.now(); state.files = []; state.userPickedTab = false; state.lastSig = '';
+  renderFiles();
+  $('#pct').textContent = '0 %'; $('#bar').style.width = '0%'; $('#statusText').textContent = 'Preparando…';
+  setRunning(true);
+  poll();
+}
+
+async function download(name, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const blob = DEMO ? new Blob([`Archivo de demostración: ${name}`])
+      : await fetch(`/api/download/${encodeURIComponent(name)}`, { cache:'no-store' }).then(r => {
+          if (!r.ok) throw new Error(`No se encontró «${name}» en el servidor. Genera de nuevo.`); return r.blob(); });
+    const a = Object.assign(document.createElement('a'), { href:URL.createObjectURL(blob), download:name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  } catch (e){ notify(e.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+/* ── Modo demostración (?demo): simula el backend para revisar la interfaz ── */
+const Demo = (() => {
+  const ET = [
+    ['Reforma tributaria', 'Gobierno radicará la nueva reforma tributaria: qué cambia para los asalariados', 'POLÍTICA', '7:50 AM', 'Es la decisión con mayor impacto nacional del día: toca el bolsillo de todos los asalariados, y por eso supera a la alerta climática, que es regional.'],
+    ['Alerta por lluvias', 'Ideam activa alerta naranja por lluvias en la región Andina', 'NACIÓN', '6:10 AM', 'Hay riesgo para la vida y la movilidad en varias regiones; va detrás de la reforma porque su alcance es más acotado.'],
+    ['Dólar rompe barrera', 'TRM hoy: el dólar rompe una barrera que no se veía desde 2021', 'ECONOMÍA', '6:20 AM', 'Movimiento histórico del tipo de cambio con efecto en precios, aunque menos urgente que la alerta.'],
+    ['Dengue se duplica', 'Casos de dengue se duplican: así avanza el plan de vacunación', 'SALUD', '8:02 AM', 'Tema de salud pública en ascenso; pesa menos que el dólar porque se concentra en zonas específicas.'],
+    ['Nómina de la Selección', 'Selección Colombia: nómina oficial para la doble fecha de eliminatorias', 'DEPORTES', '7:42 AM', 'Mucho interés de audiencia, pero sin efecto material en la vida diaria frente a las notas de arriba.'],
+    ['Cierres en la Caracas', 'Movilidad en Bogotá: así operarán los cierres por las obras de la Caracas', 'BOGOTÁ', '7:56 AM', 'Afecta a Bogotá todos los días; queda aquí por ser de alcance local.'],
+    ['IA en universidades', 'Boom de IA generativa en universidades: el debate que divide a los rectores', 'TECNOLOGÍA', '7:38 AM', 'Debate relevante a mediano plazo, sin urgencia hoy.'],
+    ['Cartel del Picnic', 'Festival Estéreo Picnic confirma sus cabezas de cartel para 2027', 'CULTURA', '7:58 AM', 'Nota de entretenimiento con buen tráfico; es la de menor peso informativo del día.'],
+  ];
+  const PF = [
+    ['Ecopetrol ajusta su plan', 'Ecopetrol ajusta su plan de transición energética al 2030', 'ECONOMÍA', '2:57 PM', 'Afecta a la mayor empresa del país y a las finanzas públicas; supera a Bancolombia por su peso fiscal.'],
+    ['Bancolombia sorprende', 'Resultados de Bancolombia superan las previsiones de los analistas', 'EMPRESAS', '3:32 PM', 'Resultados que mueven la bolsa, con menos alcance que Ecopetrol.'],
+    ['Cambios en subsidios VIS', 'Subsidios VIS: los cambios que deben conocer los compradores', 'FINANZAS', '1:16 PM', 'Impacto directo en quienes compran vivienda; va detrás de los grandes emisores.'],
+    ['Café exporta 18 % más', 'Exportaciones de café crecen 18 % impulsadas por Asia', 'MERCADOS', '12:32 PM', 'Buena noticia sectorial con efecto en las regiones cafeteras.'],
+    ['Startups levantan US$120M', 'Startups colombianas levantan US$120 millones en ronda regional', 'NEGOCIOS', '2:42 PM', 'Señal positiva para el emprendimiento, de alcance más acotado.'],
+    ['Nueva terminal de carga', 'El Dorado inaugura su nueva terminal de carga aérea', 'EMPRESAS', '11:15 AM', 'Infraestructura útil para la logística; la de menor urgencia del día.'],
+    ['Peso se fortalece', 'El peso colombiano se fortalece por tercera jornada consecutiva', 'MERCADOS', '10:05 AM', 'Dato de mercado del día, sin decisión de fondo detrás.'],
+    ['Inflación de noviembre', 'Analistas prevén que la inflación de noviembre siga a la baja', 'ECONOMÍA', '9:40 AM', 'Es una expectativa, no un dato oficial; por eso cierra el ranking.'],
+  ];
+  const mk = (rows, medio) => rows.map(([t, o, c, hr, why], i) => ({ t, o, c, hr, why, d:'2026-12-11', s:medio, r:i + 1, u:'https://www.eltiempo.com/' }));
+  const crit = {
+    'El Tiempo':'Pesa más lo que cambia el bolsillo o la seguridad de la gente en todo el país; lo regional y el entretenimiento quedan abajo.',
+    'Portafolio':'Primero las decisiones de los grandes emisores y su efecto fiscal; después las noticias de cada sector.',
+  };
+  let snap = { running:false, progress:0, status:'En espera', logs:['Flowcats 4 en modo demostración.'], files:[], groq_active:true, topics:{} };
+  function run(p){
+    snap = { running:true, progress:2, status:'Preparando…', logs:['=== INICIANDO PROCESO (demostración) ==='], files:[], groq_active:true,
+             topics:{ 'El Tiempo':[], 'Portafolio':[], flowcards:[], criterio:{} } };
+    const steps = [];
+    p.selected_sources.forEach(src => {
+      for (let k = 1; k <= 5; k++) steps.push(() => { snap.progress = Math.min(90, snap.progress + 8); snap.status = `Buscando notas de ${src}, sección ${k} de 5`; snap.logs.push(`Espere un momento, buscando noticias para ${src} (${snap.progress}%)`); });
+    });
+    if (p.process_type !== 'temas_del_dia') steps.push(() => {
+      snap.topics.flowcards = p.selected_sources.flatMap(src => mk(src === 'El Tiempo' ? ET : PF, src).slice(0, 5).map(x => ({ ...x, t:x.t, r:null, why:'' })));
+      snap.logs.push('[+] Flowcards listas.');
+    });
+    if (p.process_type !== 'flowcards') p.selected_sources.forEach(src => steps.push(() => {
+      snap.status = `Comparando las notas de hoy de ${src}`; snap.progress = 95;
+      snap.topics[src] = mk(src === 'El Tiempo' ? ET : PF, src); snap.topics.criterio = { ...snap.topics.criterio, [src]:crit[src] };
+      snap.logs.push(`[+] Temas del Día de ${src}: 8 puestos.`);
+    }));
+    steps.push(() => {
+      snap.running = false; snap.progress = 100; snap.status = 'Proceso completado exitosamente';
+      snap.files = [...(p.process_type !== 'temas_del_dia' ? p.selected_sources.map(s => `${s}.xlsx`) : []), ...(p.process_type !== 'flowcards' ? ['TEMAS DEL DÍA.xlsx'] : [])];
+      snap.logs.push('=== PROCESO COMPLETADO EXITOSAMENTE ===');
+    });
+    steps.forEach((f, i) => setTimeout(f, 450 * (i + 1)));
+  }
+  const status = () => Promise.resolve(JSON.parse(JSON.stringify(snap)));
+  return { run, status };
+})();
+
+/* ── Arranque ── */
+(function init(){
+  const now = new Date();
+  $('#today').textContent = now.toLocaleDateString('es-CO', { weekday:'long', day:'numeric', month:'long', year:'numeric' });
+  ['#optTemas', '#optFlow', '#srcET', '#srcPF'].forEach(s => $(s).addEventListener('change', syncRunButton));
+  $('#runBtn').addEventListener('click', run);
+  document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') run(); });
+  $('#tabs').addEventListener('click', e => {
+    const b = e.target.closest('button[data-tab]'); if (!b) return;
+    state.tab = b.dataset.tab; state.userPickedTab = true; renderBoard();
+  });
+  $('#fileList').addEventListener('click', e => { const b = e.target.closest('button[data-file]'); if (b) download(b.dataset.file, b); });
+  $('#downloadAll').addEventListener('click', async e => { for (const f of state.files) await download(f, e.currentTarget); });
+  $('#copyLog').addEventListener('click', () => navigator.clipboard.writeText($('#logText').textContent).then(() => notify('Registro copiado')));
+  syncRunButton(); renderFiles(); renderBoard(); poll();
+})();
+</script>
+</body>
+</html>
