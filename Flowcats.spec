@@ -26,7 +26,10 @@ a = Analysis(
         'groq',
         'httpx',
         'pydantic',
-        'anyio'
+        'anyio',
+        'marfeel_compass',
+        'playwright',
+        'playwright.sync_api'
     ],
     hookspath=[],
     hooksconfig={},

@@ -744,6 +744,43 @@ def _plain_text(text: str, limit: int) -> str:
     return clean[:limit]
 
 
+def load_compass_audience() -> dict:
+    """Audiencia en vivo de Marfeel Compass por nota ({clave_de_nota: datos}). Vacío si no hay sesión
+    (por ejemplo en Render) o si la lectura falla: Temas del Día sigue funcionando sin estos datos."""
+    try:
+        import marfeel_compass
+    except ImportError:
+        return {}
+    if not marfeel_compass.find_session_file():
+        print("   [i] Marfeel: no hay sesión guardada; el ranking se arma sin audiencia real.")
+        return {}
+    print("\n>> Leyendo la audiencia en vivo de Marfeel Compass (puede tardar un minuto)...")
+    try:
+        arts = marfeel_compass.fetch_compass_articles()
+    except Exception as exc:
+        print(f"   [!] Marfeel: {exc}. El ranking se arma sin audiencia real.")
+        return {}
+    return {_story_key(a["url"]): a for a in arts}
+
+
+def _attach_audience(candidates: list[dict], audiencia: dict) -> int:
+    """Pega a cada candidata sus datos de Marfeel (art['mf']); devuelve cuántas los tienen."""
+    con_datos = 0
+    for art in candidates:
+        art["mf"] = audiencia.get(_story_key(art["art_url"])) if audiencia else None
+        con_datos += bool(art["mf"])
+    return con_datos
+
+
+def _audience_text(art: dict) -> str:
+    mf = art.get("mf")
+    if not mf:
+        return "Marfeel: poco tráfico (fuera de las más leídas)"
+    busqueda = mf["mediums_pct"].get("search")
+    extra = f", {busqueda}% desde buscadores" if busqueda else ""
+    return f"Marfeel: {mf['users']} lectores ahora, {mf['pageviews']} vistas hoy{extra}"
+
+
 def collect_temas_candidates(medio: str) -> list[dict]:
     """Reúne todas las notas de hoy de todas las secciones del medio (sin el historial de Flowcards).
     Si hoy hay pocas, completa con las más recientes de días anteriores, marcadas como tal."""
@@ -856,7 +893,8 @@ def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, 
     return None, ""
 
 
-def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int) -> tuple[list[dict], str, str] | None:
+def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int,
+                         con_audiencia: bool = False) -> tuple[list[dict], str, str] | None:
     """Pide a la IA comparar todas las notas y ordenarlas del puesto 1 al `wanted`, con motivo por puesto."""
     if not get_groq_api_key():
         return None
@@ -866,8 +904,15 @@ def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int) -> tup
     for i, art in enumerate(candidates, 1):
         marca = "" if art["es_de_hoy"] else " [DÍA ANTERIOR]"
         secciones = ", ".join(art["secciones"])
-        lines.append(f"{i}. [{secciones}] {art['hora']}{marca} | {art['titulo_raw']} | {_plain_text(art.get('resumen', ''), 180)}")
+        audiencia = f" | {_audience_text(art)}" if con_audiencia else ""
+        lines.append(f"{i}. [{secciones}] {art['hora']}{marca} | {art['titulo_raw']} | "
+                     f"{_plain_text(art.get('resumen', ''), 110 if con_audiencia else 180)}{audiencia}")
     listado = "\n".join(lines)
+    criterio_audiencia = (
+        "\n   Cada nota trae datos REALES de Marfeel (lectores en este momento y vistas de hoy): úsalos como la "
+        "prueba principal de este criterio. Una nota muy leída debe subir, pero no supera a otra de mucho más "
+        "impacto solo por tráfico. Cuando las cifras de Marfeel pesen en un puesto, cítalas en el motivo."
+    ) if con_audiencia else ""
 
     prompt = f"""Eres el editor jefe de portada de {medio} ({perfil}).
 Hoy es {now:%Y-%m-%d} y son las {now:%I:%M %p} en Bogotá. Estas son TODAS las notas publicadas hoy en el sitio ({len(candidates)}):
@@ -879,7 +924,7 @@ ORDEN OBLIGATORIO: el puesto 1 es la nota MÁS importante del día y el puesto {
 
 CRITERIOS, en orden de peso:
 1. Impacto: a cuántas personas afecta y qué tan grave o trascendente es (país, bolsillo, seguridad, salud, instituciones).
-2. Interés de audiencia y de búsqueda: lo que la gente está buscando o comentando hoy.
+2. Interés de audiencia y de búsqueda: lo que la gente está buscando o comentando hoy.{criterio_audiencia}
 3. Novedad: un hecho nuevo de hoy pesa más que un seguimiento o una nota de días anteriores.
 4. Utilidad para el lector: servicio, cifras, decisiones de dinero.
 5. Variedad: no pongas dos notas del mismo hecho; si dos notas pesan parecido, reparte entre secciones.
@@ -945,12 +990,15 @@ def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | Non
     Cada puesto explica su puntaje frente al anterior."""
     exclude = exclude or set()
     taken = taken or []
+    # Bono de audiencia real (Marfeel): hasta +20 para la más vista entre las candidatas.
+    vistas = sorted((a["mf"]["pageviews"] for a in candidates if a.get("mf")), reverse=True)
     scored = []
     for i, art in enumerate(candidates):
         if i in exclude:
             continue
         seo = analyze_seo_potential(art)
-        score = seo["seo_score"] + 5 * (len(art["secciones"]) - 1) - (0 if art["es_de_hoy"] else 15)
+        bono = round(20 * (1 - vistas.index(art["mf"]["pageviews"]) / len(vistas))) if art.get("mf") else 0
+        score = seo["seo_score"] + bono + 5 * (len(art["secciones"]) - 1) - (0 if art["es_de_hoy"] else 15)
         scored.append((max(0, min(100, score)), art["timestamp"], i, seo["seo_reason"]))
     scored.sort(reverse=True)
 
@@ -983,12 +1031,14 @@ def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | Non
             extras.append(f"aparece en {len(art['secciones'])} secciones ({', '.join(art['secciones'])})")
         if not art["es_de_hoy"]:
             extras.append("es de un día anterior y entra para completar los 8")
+        if art.get("mf"):
+            extras.append(_audience_text(art))
         detalle = f"; {'; '.join(extras)}" if extras else ""
         p["motivo"] = f"{p['puntaje']}/100, {comparacion}: {p['reason']}{detalle}."
     return picked
 
 
-def select_temas_del_dia(medio: str, on_step=None) -> dict:
+def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None) -> dict:
     """Arma los 8 Temas del Día de un medio. Devuelve {medio, items, criterio, fuente, candidatas, de_hoy}.
     `on_step` se llama al terminar cada etapa (para la barra de progreso)."""
     step = on_step or (lambda: None)
@@ -1002,9 +1052,12 @@ def select_temas_del_dia(medio: str, on_step=None) -> dict:
         step()
         return result
 
+    con_datos = _attach_audience(candidates, audiencia or {})
+    if con_datos:
+        print(f"   [{medio}] Marfeel tiene audiencia en vivo de {con_datos} de las {len(candidates)} candidatas.")
     wanted = min(TEMAS_TOTAL, len(candidates))
     print(f"   [{medio}] Comparando {len(candidates)} notas para decidir el orden del 1 al {TEMAS_TOTAL}...")
-    ai = rank_temas_with_groq(candidates, medio, wanted)
+    ai = rank_temas_with_groq(candidates, medio, wanted, con_audiencia=bool(con_datos))
     if ai:
         shortlist, criterio, model = ai
         fuente = f"Groq ({model})"
@@ -1027,6 +1080,8 @@ def select_temas_del_dia(medio: str, on_step=None) -> dict:
             for r in relleno:
                 r["motivo"] = "Completa el ranking (la IA no la ubicó): " + r["motivo"]
         shortlist += relleno
+    if con_datos:
+        fuente += " + audiencia Marfeel"
     if not criterio:
         criterio = ("Orden por puntaje editorial: peso de la sección, frescura, tracción de tendencia y presencia "
                     f"en varias secciones, con máximo {TEMAS_MAX_PER_SECTION} notas por sección.")
@@ -1049,7 +1104,10 @@ def select_temas_del_dia(medio: str, on_step=None) -> dict:
             "motivo_ranking": p.get("motivo") or "—",
             "seo_score": p.get("puntaje") or 0,
             "analysis_source": fuente,
+            "mf_users": (art.get("mf") or {}).get("users"),
+            "mf_pageviews": (art.get("mf") or {}).get("pageviews"),
         })
+        art.pop("mf", None)
         result["items"].append(art)
     step()
 
@@ -1884,13 +1942,14 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     if temas_media:
         print(f"\n--- PROCESANDO TEMAS DEL DÍA (Top {TEMAS_TOTAL} por medio con análisis comparativo) ---")
         rankings = []
+        audiencia = load_compass_audience()
         progress = {"done": current_task}
         for medio in temas_media:
             def _step(medio=medio):
                 progress["done"] += 1
                 pct = min(99, int((progress["done"] / total_tasks) * 100))
                 print(f"Espere un momento, armando Temas del Día - {medio} ({pct}%)")
-            ranking = select_temas_del_dia(medio, on_step=_step)
+            ranking = select_temas_del_dia(medio, on_step=_step, audiencia=audiencia)
             rankings.append(ranking)
             temas_por_medio[medio] = ranking["items"]
             if ranking["items"]:
@@ -2086,6 +2145,42 @@ class FlowcatsApp(_BaseAppClass):
         card.bind("<Button-1>", lambda e, c=chk: c.toggle())
         return chk
 
+    def _refresh_marfeel_label(self):
+        try:
+            import marfeel_compass
+            path = marfeel_compass.find_session_file()
+        except ImportError:
+            self.mf_label.configure(text="No disponible en esta versión.")
+            self.btn_mf.configure(state="disabled")
+            return
+        if path:
+            fecha = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d/%m %I:%M %p")
+            self.mf_label.configure(text=f"Sesión guardada ({fecha}). Dura unas 2 semanas.",
+                                    text_color=self.C_MUTED)
+        else:
+            self.mf_label.configure(text="Sin sesión: el ranking no usa audiencia real.", text_color=self.C_AMBER)
+
+    def marfeel_login(self):
+        """Abre Marfeel para iniciar sesión (sin bloquear la ventana) y guarda la sesión."""
+        import marfeel_compass
+        self.btn_mf.configure(state="disabled", text="Esperando…")
+        self.mf_label.configure(text="Inicia sesión en la ventana de Marfeel que se abrió.", text_color=self.C_PAPER)
+
+        def work():
+            try:
+                ok = marfeel_compass.login_interactive()
+            except Exception as exc:
+                print(f"[!] Marfeel: no se pudo abrir el inicio de sesión ({exc})")
+                ok = False
+
+            def done():
+                self.btn_mf.configure(state="normal", text="Iniciar sesión")
+                self._refresh_marfeel_label()
+                if not ok:
+                    self.mf_label.configure(text="No se guardó la sesión. Intenta de nuevo.", text_color=self.C_AMBER)
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
     # ───────────────────────── panel izquierdo ─────────────────────────
     def _build_sidebar(self):
         side = ctk.CTkScrollableFrame(self, width=318, fg_color=self.C_BG1, corner_radius=0,
@@ -2148,6 +2243,18 @@ class FlowcatsApp(_BaseAppClass):
             media_row, self.el_tiempo_var, "El Tiempo", None, self.C_BLUE, "#2563EB", cell=0)
         self.portafolio_check = self._option_card(
             media_row, self.portafolio_var, "Portafolio", None, self.C_AMBER, "#D97706", cell=1)
+
+        # Marfeel: audiencia en vivo para Temas del Día
+        self._section(side, "03 · AUDIENCIA MARFEEL")
+        mf_row = ctk.CTkFrame(side, fg_color="transparent")
+        mf_row.pack(fill="x", padx=14, pady=3)
+        self.mf_label = ctk.CTkLabel(mf_row, text="", font=(self.F_BODY, 11), text_color=self.C_FAINT,
+                                     anchor="w", justify="left", wraplength=170)
+        self.mf_label.pack(side="left", fill="x", expand=True)
+        self.btn_mf = ctk.CTkButton(mf_row, text="Iniciar sesión", width=96, height=28, corner_radius=6,
+                                    font=(self.F_BODY, 11), command=self.marfeel_login)
+        self.btn_mf.pack(side="right")
+        self._refresh_marfeel_label()
 
         # Ejecución
         self.btn_run = ctk.CTkButton(side, text="▶  INICIAR BÚSQUEDA", font=(self.F_HEAD, 14, "bold"),
