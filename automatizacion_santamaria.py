@@ -29,6 +29,7 @@ import os
 import json
 import time
 import urllib.parse
+import unicodedata
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 import shutil
@@ -698,14 +699,28 @@ def _temas_feeds_for(medio: str) -> tuple[list[tuple[str, str]], str]:
     return list(config["feeds"].items()), config["url_base"]
 
 
+_STORY_ID_RE = re.compile(r"-(\d{5,})(?:\.html?)?$")
+
+
 def _story_key(url: str) -> str:
-    """Clave de una nota sin esquema, www, parámetros ni barra final (misma nota en varios feeds)."""
+    """Clave de una nota sin esquema, www, parámetros ni barra final (misma nota en varios feeds).
+    El Tiempo y Portafolio terminan la URL en un id numérico: si lo hay, la clave es ese id, así la
+    misma nota publicada bajo dos rutas de sección distintas cuenta una sola vez."""
     parts = urllib.parse.urlsplit(url)
-    return (parts.netloc.lower().replace("www.", "") + parts.path.rstrip("/")).lower()
+    host = parts.netloc.lower().replace("www.", "")
+    path = parts.path.rstrip("/").lower()
+    m = _STORY_ID_RE.search(path)
+    return f"{host}#{m.group(1)}" if m else host + path
+
+
+def _norm_title(title: str) -> str:
+    """Titular sin tildes, signos ni espacios repetidos, para comparar titulares idénticos."""
+    plain = unicodedata.normalize("NFKD", str(title or "")).encode("ascii", "ignore").decode()
+    return " ".join(re.findall(r"[a-z0-9]+", plain.lower()))
 
 
 def _title_tokens(title: str) -> set:
-    return {w for w in re.findall(r"\w+", title.lower()) if len(w) > 3 and w not in STOP_WORDS}
+    return {w for w in _norm_title(title).split() if len(w) > 3 and w not in STOP_WORDS}
 
 
 def _similar_titles(a: str, b: str) -> bool:
@@ -762,12 +777,16 @@ def collect_temas_candidates(medio: str) -> list[dict]:
                 continue
             by_key[key] = {**item, "categoria": section, "secciones": [section]}
 
-    pool_items, seen_titles = [], set()
+    pool_items, seen_titles = [], {}
     for art in sorted(by_key.values(), key=lambda a: a["timestamp"], reverse=True):
-        title_key = art["titulo_raw"].strip().lower()
-        if not title_key or title_key in seen_titles:
+        title_key = _norm_title(art["titulo_raw"])
+        if not title_key:
             continue
-        seen_titles.add(title_key)
+        if title_key in seen_titles:  # misma nota con otra URL: se suman sus secciones
+            kept = seen_titles[title_key]
+            kept["secciones"] += [s for s in art["secciones"] if s not in kept["secciones"]]
+            continue
+        seen_titles[title_key] = art
         pool_items.append(art)
 
     # Verificar cada nota en su página ANTES de comparar: fecha real de publicación (el RSS puede traer
@@ -908,10 +927,24 @@ Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lis
     return picked, _plain_text(data.get("criterio_general", ""), 400), model
 
 
-def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | None = None) -> list[dict]:
+def _is_repeat(art: dict, chosen: list[dict]) -> bool:
+    """True si `art` es la misma nota o el mismo hecho que alguna ya elegida."""
+    key, title = _story_key(art["art_url"]), _norm_title(art["titulo_raw"])
+    for other in chosen:
+        if key == _story_key(other["art_url"]) or title == _norm_title(other["titulo_raw"]):
+            return True
+        if _similar_titles(art["titulo_raw"], other["titulo_raw"]):
+            return True
+    return False
+
+
+def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | None = None,
+                         taken: list[dict] | None = None) -> list[dict]:
     """Ranking sin IA: puntaje editorial + presencia en varias secciones, con variedad de secciones
-    y sin repetir el mismo hecho. Cada puesto explica su puntaje frente al anterior."""
+    y sin repetir el mismo hecho (ni entre sí ni con `taken`, las ya elegidas por la IA).
+    Cada puesto explica su puntaje frente al anterior."""
     exclude = exclude or set()
+    taken = taken or []
     scored = []
     for i, art in enumerate(candidates):
         if i in exclude:
@@ -930,11 +963,11 @@ def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | Non
             if any(p["idx"] == i for p in picked):
                 continue
             art = candidates[i]
-            if strict:
-                if per_section.get(art["categoria"], 0) >= TEMAS_MAX_PER_SECTION:
-                    continue
-                if any(_similar_titles(art["titulo_raw"], candidates[p["idx"]]["titulo_raw"]) for p in picked):
-                    continue
+            # Nunca se repite una nota ni un mismo hecho; solo se relaja el tope por sección.
+            if _is_repeat(art, taken + [candidates[p["idx"]] for p in picked]):
+                continue
+            if strict and per_section.get(art["categoria"], 0) >= TEMAS_MAX_PER_SECTION:
+                continue
             per_section[art["categoria"]] = per_section.get(art["categoria"], 0) + 1
             picked.append({"idx": i, "puntaje": score, "reason": reason, "titular_25": ""})
 
@@ -977,8 +1010,19 @@ def select_temas_del_dia(medio: str, on_step=None) -> dict:
         fuente = f"Groq ({model})"
     else:
         shortlist, criterio, fuente = [], "", "Heurístico"
+    # La IA a veces elige dos notas del mismo hecho (o la misma nota con otra URL): se deja la mejor ubicada.
+    unique, dropped = [], set()
+    for p in shortlist:
+        if _is_repeat(candidates[p["idx"]], [candidates[u["idx"]] for u in unique]):
+            dropped.add(p["idx"])
+            print(f"   [i] {medio}: se descarta una nota repetida en el ranking: {candidates[p['idx']]['titulo_raw'][:80]}")
+            continue
+        unique.append(p)
+    shortlist = unique
     if len(shortlist) < wanted:
-        relleno = rank_temas_heuristic(candidates, wanted - len(shortlist), exclude={p["idx"] for p in shortlist})
+        relleno = rank_temas_heuristic(candidates, wanted - len(shortlist),
+                                       exclude={p["idx"] for p in shortlist} | dropped,
+                                       taken=[candidates[p["idx"]] for p in shortlist])
         if shortlist:
             for r in relleno:
                 r["motivo"] = "Completa el ranking (la IA no la ubicó): " + r["motivo"]
