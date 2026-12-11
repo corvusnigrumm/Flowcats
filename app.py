@@ -56,16 +56,12 @@ execution_state: Dict[str, Any] = {
     "progress": 0,
     "status": "Sistema en espera · listo para ejecutar",
     "logs": [
-        "[✓] Flowcats v2.0 inicializado.",
+        "[✓] Flowcats v3.0 inicializado.",
         "[*] Esperando instrucciones del operador..."
     ],
     "last_updated": time.time(),
     "files_generated": [],
-    "topics": {
-        "top": [],
-        "El Tiempo": [],
-        "Portafolio": []
-    }
+    "topics": {"El Tiempo": [], "Portafolio": [], "flowcards": [], "criterio": {}},
 }
 
 class LogRedirector:
@@ -124,7 +120,6 @@ class LogRedirector:
 class RunRequest(BaseModel):
     selected_sources: List[str] = ["El Tiempo", "Portafolio"]
     process_type: str = "both"  # "flowcards", "temas_del_dia", "both"
-    include_amp: bool = True
 
 
 def format_article_topic(art: dict, source_name: str) -> dict:
@@ -156,12 +151,17 @@ def format_article_topic(art: dict, source_name: str) -> dict:
         "d": fecha,
         "hr": hora,
         "u": url,
+        "o": str(art.get("titulo_raw") or "").strip(),          # titular original de la nota
         "r": art.get("ranking"),                         # puesto en Temas del Día (None en Flowcards)
         "why": str(art.get("motivo_ranking") or "").strip(),  # por qué ocupa ese puesto
     }
 
 
-def background_scraper_task(selected_sources: List[str], process_type: str, include_amp: bool):
+def _empty_topics() -> dict:
+    return {"El Tiempo": [], "Portafolio": [], "flowcards": [], "criterio": {}}
+
+
+def background_scraper_task(selected_sources: List[str], process_type: str):
     global execution_state
     original_stdout = sys.stdout
     original_stderr = sys.stderr  # BUG FIX: capturar stderr antes de redirigir
@@ -178,36 +178,30 @@ def background_scraper_task(selected_sources: List[str], process_type: str, incl
         execution_state["status"] = "Inicializando motores de extracción..."
         execution_state["logs"] = [
             "=== INICIANDO PROCESO EN FLOWCATS WEB ===",
-            f"[*] Modo de proceso: {process_type.upper()} ({'Flowcards (máx 3 palabras)' if run_flowcards else ''}{' + ' if run_flowcards and run_temas else ''}{'Temas del Día (<= 25 chars)' if run_temas else ''})",
+            f"[*] Modo de proceso: {process_type.upper()} ({'Flowcards (máx 5 palabras)' if run_flowcards else ''}{' + ' if run_flowcards and run_temas else ''}{'Temas del Día (<= 25 chars)' if run_temas else ''})",
             f"[*] Fuentes seleccionadas: {', '.join(selected_sources)}",
-            f"[*] Motor IA: Groq ({GROQ_MODEL}) · {'Conectado' if get_groq_api_key() else 'Modo heurístico'}",
-            f"[*] Incluir URLs AMP: {'Sí' if include_amp else 'No'}"
+            f"[*] Motor IA: Groq ({GROQ_MODEL}) · {'Conectado' if get_groq_api_key() else 'Modo heurístico'}"
         ]
         execution_state["files_generated"] = []
-        execution_state["topics"] = {"top": [], "El Tiempo": [], "Portafolio": []}
+        execution_state["topics"] = _empty_topics()
 
     sys.stdout = redirector
     sys.stderr = redirector
     try:
-        results = run_scraper_selected(selected_sources, process_type=process_type, include_amp=include_amp)
-        
-        topics_et = []
-        topics_pf = []
-        topics_top = []
+        results = run_scraper_selected(selected_sources, process_type=process_type)
+        topics = _empty_topics()
 
         if isinstance(results, dict):
-            raw_et = results.get("El Tiempo", [])
-            raw_pf = results.get("Portafolio", [])
-            raw_top = results.get("top", [])
-            
-            if run_el_tiempo and raw_et:
-                topics_et = [format_article_topic(a, "El Tiempo") for a in raw_et]
-            
-            if run_portafolio and raw_pf:
-                topics_pf = [format_article_topic(a, "Portafolio") for a in raw_pf]
-
-            if run_temas and raw_top:
-                topics_top = [format_article_topic(a, a.get("medio") or "El Tiempo") for a in raw_top]
+            # Temas del Día: un ranking propio por medio (8 puestos), con el criterio de la IA.
+            for medio, ranking in (results.get("temas") or {}).items():
+                if medio in topics:
+                    topics[medio] = [format_article_topic(a, medio) for a in ranking.get("items", [])]
+                    topics["criterio"][medio] = str(ranking.get("criterio") or "").strip()
+            # Flowcards: una nota por sección y medio.
+            if run_flowcards:
+                for medio, enabled in (("El Tiempo", run_el_tiempo), ("Portafolio", run_portafolio)):
+                    if enabled:
+                        topics["flowcards"] += [format_article_topic(a, medio) for a in results.get(medio, [])]
 
         # Detectar archivos generados según el tipo de proceso y medio (en dist o raíz)
         files = []
@@ -228,11 +222,7 @@ def background_scraper_task(selected_sources: List[str], process_type: str, incl
             execution_state["progress"] = 100
             execution_state["status"] = "Proceso completado exitosamente"
             execution_state["files_generated"] = files
-            execution_state["topics"] = {
-                "top": topics_top,
-                "El Tiempo": topics_et,
-                "Portafolio": topics_pf
-            }
+            execution_state["topics"] = topics
             execution_state["logs"].append("=== PROCESO COMPLETADO EXITOSAMENTE ===")
             
     except Exception as exc:
@@ -260,12 +250,11 @@ def api_run_scraper(req: RunRequest, background_tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="Ya hay un proceso de extracción en ejecución.")
         execution_state["running"] = True
 
-    background_tasks.add_task(background_scraper_task, req.selected_sources, req.process_type, req.include_amp)
+    background_tasks.add_task(background_scraper_task, req.selected_sources, req.process_type)
     return {
         "message": "Proceso iniciado en segundo plano",
         "sources": req.selected_sources,
-        "process_type": req.process_type,
-        "include_amp": req.include_amp
+        "process_type": req.process_type
     }
 
 
@@ -389,7 +378,7 @@ HTML_CONTENT = r'''<!DOCTYPE html>
 
 <style>
 /* ============================================================
-   FLOWCATS v2.0 · "Mesa de redacción" — dark editorial console
+   FLOWCATS · "Mesa de redacción" — dark editorial console (base v2 + capa v3 al final)
    ============================================================ */
 :root{
   --bg-0:#0B0F19;
@@ -610,29 +599,6 @@ button{font-family:inherit}
   background:var(--spring);border-color:transparent;color:#04120C;
   box-shadow:0 0 13px rgba(0,250,154,.5);transform:scale(1.06);
 }
-.switch-row{
-  display:flex;justify-content:space-between;align-items:center;gap:14px;
-  margin-top:13px;padding:13px 15px;border-radius:8px;cursor:pointer;
-  background:var(--panel-deep);border:1px solid var(--border);
-  transition:border-color .25s,opacity .25s;
-}
-.switch-row:hover{border-color:rgba(59,130,246,.45)}
-.switch-row.locked{opacity:.5;pointer-events:none}
-.switch-info{display:flex;flex-direction:column;gap:2px}
-.switch-info strong{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:7px}
-.switch-info strong i{color:#60A5FA;font-size:12px}
-.switch-info span{font-size:11px;color:var(--muted)}
-.switch{position:relative;display:inline-flex;flex:none}
-.switch input{position:absolute;opacity:0;width:100%;height:100%;cursor:pointer}
-.track{
-  width:46px;height:25px;border-radius:99px;display:block;position:relative;
-  background:rgba(148,163,184,.2);border:1px solid var(--border);
-  transition:all .3s ease;pointer-events:none;
-}
-.thumb{position:absolute;top:2px;left:2px;width:19px;height:19px;border-radius:50%;background:#94A3B8;transition:left .3s cubic-bezier(.34,1.56,.64,1),background .3s}
-.switch input:checked + .track{background:linear-gradient(135deg,var(--emerald),var(--spring));border-color:transparent;box-shadow:0 0 14px rgba(16,185,129,.4)}
-.switch input:checked + .track .thumb{left:23px;background:#fff}
-.switch input:focus-visible + .track{outline:2px solid var(--spring);outline-offset:3px}
 
 .btn-run{
   width:100%;margin-top:16px;padding:15px 22px;border:none;border-radius:8px;
@@ -920,6 +886,146 @@ button{font-family:inherit}
   .topic-row{gap:12px}
   .topic-rank{font-size:25px;width:34px}
 }
+/* ============================================================
+   FLOWCATS v3.0 · "Nueva edición"
+   Misma mesa de redacción, nueva maqueta: riel de control fijo
+   a la izquierda y el radar de Temas del Día como protagonista.
+   ============================================================ */
+:root{
+  --gold:#E8B04B;
+  --gold-soft:rgba(232,176,75,.14);
+  --panel:#121A2B;
+  --panel-deep:#0D1422;
+  --card:#162035;
+  --border:rgba(255,255,255,.07);
+  --border-hi:rgba(232,176,75,.35);
+}
+body{background:radial-gradient(1200px 600px at 85% -10%,rgba(232,176,75,.07),transparent 60%),linear-gradient(168deg,var(--bg-0) 0%,var(--bg-1) 100%);background-attachment:fixed}
+.bg-lamp{background:radial-gradient(closest-side,rgba(16,185,129,.10),transparent 72%)}
+
+/* Cabecera */
+.ver-chip{color:#1A1206;background:var(--gold);border-color:transparent;font-size:11px;letter-spacing:1.5px;padding:3px 9px}
+.new-chip{
+  align-self:center;font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:2px;text-transform:uppercase;
+  color:var(--gold);border:1px dashed rgba(232,176,75,.55);border-radius:4px;padding:3px 8px;transform:rotate(-2deg);
+}
+.double-rule{height:8px;border-top:3px solid transparent;border-image:linear-gradient(90deg,var(--gold),var(--spring) 45%,rgba(255,255,255,.18)) 1;border-bottom:1px solid rgba(255,255,255,.16)}
+.cat-stamp{border-color:rgba(232,176,75,.45);box-shadow:3px 3px 0 rgba(0,0,0,.45),0 0 26px rgba(232,176,75,.15)}
+
+/* Maqueta */
+.deck{max-width:1360px}
+.layout{display:grid;grid-template-columns:360px minmax(0,1fr);gap:22px;align-items:start}
+.rail{position:sticky;top:16px;display:flex;flex-direction:column;gap:18px}
+.content{display:flex;flex-direction:column;gap:20px;min-width:0}
+
+.panel{
+  background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none;
+  border-radius:14px;padding:20px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 14px 34px rgba(2,6,17,.45);
+}
+.panel-tag{color:var(--paper);letter-spacing:2px}
+.panel-tag .num{color:var(--gold);background:var(--gold-soft);border-radius:4px;padding:2px 6px}
+
+/* Riel · opciones */
+.modes-grid{grid-template-columns:1fr;gap:8px}
+.mode-card{align-items:flex-start;padding:12px 14px;border-radius:10px}
+.mode-card .sc-check{margin-top:2px}
+.mc-title{font-size:14px;font-weight:700;color:var(--paper);display:flex;align-items:center;gap:7px}
+.mc-desc{font-size:12px;line-height:1.45;color:var(--muted)}
+.mode-card.selected,.source-card.selected{
+  border-left-color:var(--gold);
+  background:linear-gradient(90deg,rgba(232,176,75,.09),rgba(232,176,75,.01)),var(--panel-deep);
+}
+.mode-card:hover,.source-card:hover{border-left-color:rgba(232,176,75,.5)}
+.mode-card.selected .sc-check,.source-card.selected .sc-check{background:var(--gold);color:#1A1206;box-shadow:0 0 12px rgba(232,176,75,.45)}
+.sources-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.source-card{padding:12px;border-radius:10px;gap:10px}
+.sc-mast.et{font-size:15px}.sc-mast.pf{font-size:13px;letter-spacing:2px}
+.sc-sub{font-size:9px;letter-spacing:1px;white-space:nowrap}
+.source-card .sc-box{overflow:hidden}
+.sec-subhead{margin:4px 0 8px}
+.btn-run{border-radius:10px}
+
+/* Riel · ejecución */
+.pct-num{font-size:30px}
+.stepper{gap:6px;margin-top:14px}
+.step{padding:4px 7px;font-size:9.5px;letter-spacing:1.2px}
+.metrics{margin-top:14px}
+.metric b.small{font-size:11px;word-break:break-all}
+
+/* Radar */
+.p-radar{padding-bottom:12px}
+.topics-tabs{gap:4px;border-bottom:none;background:var(--panel-deep);border:1px solid var(--border);border-radius:10px;padding:4px;margin-bottom:14px}
+.ttab{border-radius:7px;padding:9px 13px;font-size:12.5px}
+.ttab::after{display:none}
+.ttab.active{background:var(--card);color:var(--paper);box-shadow:inset 0 0 0 1px rgba(232,176,75,.35)}
+.ttab.active .tcount{background:var(--gold);color:#1A1206}
+.ttab .fa-layer-group{color:var(--spring);font-size:11px}
+.criterio{
+  margin:0 0 14px;padding:12px 16px;border-radius:10px;
+  background:linear-gradient(90deg,var(--gold-soft),transparent 80%);border-left:3px solid var(--gold);
+  font-size:13px;line-height:1.55;color:#D9D3C2;
+}
+.criterio b{display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:2px;text-transform:uppercase;color:var(--gold);margin-bottom:4px}
+.topics-list,.topics-list.is-empty{columns:1;display:flex;flex-direction:column;gap:10px;padding-top:0}
+.topic-row,.fc-row{
+  display:grid;grid-template-columns:62px minmax(0,1fr);gap:14px;align-items:start;
+  padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--card);
+  transition:border-color .25s,transform .25s;
+}
+.topic-row:hover,.fc-row:hover{border-color:var(--border-hi);transform:translateX(3px)}
+.topic-row.podium{border-color:rgba(0,250,154,.22);background:linear-gradient(100deg,rgba(0,250,154,.06),transparent 55%),var(--card)}
+.topic-rank{
+  width:auto;font-family:var(--serif);font-style:normal;font-weight:900;font-size:36px;line-height:1;
+  color:rgba(242,238,227,.35);-webkit-text-stroke:0;text-align:center;padding-top:2px;
+}
+.topic-row.podium .topic-rank{color:var(--spring);text-shadow:0 0 22px rgba(0,250,154,.3)}
+.topic-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.topic-title{font-size:18px;font-weight:700;line-height:1.25}
+.topic-row:hover .topic-title{color:var(--paper)}
+.topic-len{font-family:var(--mono);font-size:9.5px;color:var(--faint);background:var(--panel-deep);border:1px solid var(--border);border-radius:4px;padding:1px 6px}
+.topic-link{
+  margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex:none;
+  font-family:var(--mono);font-size:10px;font-weight:600;letter-spacing:1px;text-decoration:none;
+  color:#93C5FD;border:1px solid rgba(147,197,253,.28);border-radius:6px;padding:5px 9px;transition:all .2s;
+}
+.topic-link:hover{background:rgba(59,130,246,.15);border-color:rgba(147,197,253,.6);color:#fff}
+.topic-link i{font-size:9px}
+.topic-orig{margin-top:4px;font-size:12.5px;line-height:1.45;color:var(--faint)}
+.topic-meta{margin-top:8px;gap:8px}
+.topic-time{color:var(--gold);background:var(--gold-soft);border-color:rgba(232,176,75,.3)}
+.topic-time i{color:var(--gold)}
+.topic-why{margin-top:10px;padding-left:12px;border-left:2px solid rgba(232,176,75,.45);font-size:13px;color:#B6C2D6;max-width:none}
+.topic-why b{display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:1.6px;text-transform:uppercase;color:var(--gold);font-weight:700;margin-bottom:3px}
+.fc-row{grid-template-columns:120px minmax(0,1fr)}
+.fc-cat{
+  font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;text-align:center;
+  color:var(--spring);background:rgba(0,250,154,.08);border:1px solid rgba(0,250,154,.25);border-radius:6px;padding:6px 4px;margin-top:2px;
+}
+.topics-empty{border:1.5px dashed rgba(148,163,184,.22);border-radius:12px}
+
+/* Archivos en fila */
+#filesZone .files-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.file-card{border-radius:10px}
+.file-card:hover{transform:translateY(-2px);border-color:var(--border-hi)}
+
+/* Consola más compacta */
+.term-body{height:260px}
+
+.f-meta b{color:var(--gold)}
+
+@media (max-width:1100px){
+  .layout{grid-template-columns:1fr}
+  .rail{position:static}
+}
+@media (max-width:720px){
+  .sources-grid{grid-template-columns:1fr}
+  .topic-row{grid-template-columns:40px minmax(0,1fr);gap:10px;padding:12px}
+  .topic-rank{font-size:26px}
+  .fc-row{grid-template-columns:1fr}
+  .topic-link{margin-left:0}
+}
+
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
@@ -942,9 +1048,10 @@ button{font-family:inherit}
     <div>
       <div class="mast-title">
         <h1>FLOWCATS</h1>
-        <span class="ver-chip">v2.0 WEB</span>
+        <span class="ver-chip">v3.0</span>
+        <span class="new-chip">Nueva edición</span>
       </div>
-      <p class="mast-sub">Sala de redacción automatizada · Noticias &amp; Flowcards SEO</p>
+      <p class="mast-sub">Sala de redacción automatizada · Temas del Día &amp; Flowcards SEO</p>
     </div>
   </div>
   <div class="mast-right">
@@ -971,81 +1078,62 @@ button{font-family:inherit}
   <div class="ticker-track" id="tickerTrack"></div>
 </div>
 
-<!-- ============ CUBIERTA ============ -->
+<!-- ============ CUBIERTA v3: riel de control + radar ============ -->
 <main class="deck">
-  <div class="grid-main">
+  <div class="layout">
 
-    <!-- 01 · CONFIGURACIÓN -->
-    <section class="panel" aria-labelledby="cfgTag">
-      <div class="panel-tag" id="cfgTag"><span class="num">01</span> Configuración de extracción</div>
+    <aside class="rail">
+      <!-- 01 · CONFIGURACIÓN -->
+      <section class="panel" aria-labelledby="cfgTag">
+        <div class="panel-tag" id="cfgTag"><span class="num">01</span> Qué generar</div>
 
-      <!-- 1.1 Tipo de Proceso -->
-      <div class="sec-subhead"><i class="fa-solid fa-sliders"></i> Tipo de Proceso</div>
-      <div class="modes-grid">
-        <label class="mode-card selected" id="modeCardFlowcards">
-          <input type="checkbox" id="checkFlowcards" value="flowcards" checked>
-          <span class="sc-box">
-            <span style="font-size:13.5px;font-weight:700;color:var(--paper);display:flex;align-items:center;gap:6px;">
-              <i class="fa-solid fa-layer-group" style="color:var(--spring)"></i> Flowcards
+        <div class="modes-grid">
+          <label class="mode-card selected" id="modeCardTemas">
+            <input type="checkbox" id="checkTemas" value="temas_del_dia" checked>
+            <span class="sc-box">
+              <span class="mc-title"><i class="fa-solid fa-star" style="color:var(--gold)"></i> Temas del Día</span>
+              <span class="mc-desc">Top 8 por medio: compara todas las notas de hoy y explica cada puesto.</span>
             </span>
-            <span class="sc-sub">Máx 3 palabras clave</span>
-          </span>
-          <span class="sc-check"><i class="fa-solid fa-check"></i></span>
-        </label>
+            <span class="sc-check"><i class="fa-solid fa-check"></i></span>
+          </label>
 
-        <label class="mode-card selected" id="modeCardTemas">
-          <input type="checkbox" id="checkTemas" value="temas_del_dia" checked>
-          <span class="sc-box">
-            <span style="font-size:13.5px;font-weight:700;color:var(--paper);display:flex;align-items:center;gap:6px;">
-              <i class="fa-solid fa-star" style="color:var(--amber)"></i> Temas del Día
+          <label class="mode-card selected" id="modeCardFlowcards">
+            <input type="checkbox" id="checkFlowcards" value="flowcards" checked>
+            <span class="sc-box">
+              <span class="mc-title"><i class="fa-solid fa-layer-group" style="color:var(--spring)"></i> Flowcards SEO</span>
+              <span class="mc-desc">La nota más reciente por sección, con título de máx. 5 palabras.</span>
             </span>
-            <span class="sc-sub">Top 8 &le; 25 caracteres</span>
-          </span>
-          <span class="sc-check"><i class="fa-solid fa-check"></i></span>
-        </label>
-      </div>
+            <span class="sc-check"><i class="fa-solid fa-check"></i></span>
+          </label>
+        </div>
 
-      <!-- 1.2 Medio Informativo -->
-      <div class="sec-subhead"><i class="fa-solid fa-newspaper"></i> Medio Informativo</div>
-      <div class="sources-grid">
-        <label class="source-card selected" id="sourceCardElTiempo">
-          <input type="checkbox" value="El Tiempo" id="checkElTiempo" checked>
-          <span class="sc-box">
-            <span class="sc-mast et">EL TIEMPO</span>
-            <span class="sc-sub">22 categorías · cubrimiento nacional</span>
-          </span>
-          <span class="sc-check"><i class="fa-solid fa-check"></i></span>
-        </label>
+        <div class="sec-subhead">Medios</div>
+        <div class="sources-grid">
+          <label class="source-card selected" id="sourceCardElTiempo">
+            <input type="checkbox" value="El Tiempo" id="checkElTiempo" checked>
+            <span class="sc-box">
+              <span class="sc-mast et">EL TIEMPO</span>
+              <span class="sc-sub">22 categorías</span>
+            </span>
+            <span class="sc-check"><i class="fa-solid fa-check"></i></span>
+          </label>
 
-        <label class="source-card" id="sourceCardPortafolio">
-          <input type="checkbox" value="Portafolio" id="checkPortafolio">
-          <span class="sc-box">
-            <span class="sc-mast pf">PORTAFOLIO</span>
-            <span class="sc-sub">5 grupos económicos y empresariales</span>
-          </span>
-          <span class="sc-check"><i class="fa-solid fa-check"></i></span>
-        </label>
-      </div>
+          <label class="source-card" id="sourceCardPortafolio">
+            <input type="checkbox" value="Portafolio" id="checkPortafolio">
+            <span class="sc-box">
+              <span class="sc-mast pf">PORTAFOLIO</span>
+              <span class="sc-sub">5 grupos</span>
+            </span>
+            <span class="sc-check"><i class="fa-solid fa-check"></i></span>
+          </label>
+        </div>
 
-      <label class="switch-row" id="ampRow">
-        <span class="switch-info">
-          <strong><i class="fa-solid fa-bolt-lightning"></i> Incluir URLs AMP</strong>
-          <span>Google Accelerated Mobile Pages</span>
-        </span>
-        <span class="switch">
-          <input type="checkbox" id="ampToggle" checked>
-          <span class="track"><span class="thumb"></span></span>
-        </span>
-      </label>
+        <button class="btn-run" id="runBtn">
+          <i class="fa-solid fa-bolt"></i><span>Ejecutar automatización</span>
+        </button>
+        <p class="run-hint" id="runHint"><i class="fa-solid fa-triangle-exclamation"></i> Selecciona al menos un proceso y un medio antes de ejecutar.</p>
+      </section>
 
-      <button class="btn-run" id="runBtn">
-        <i class="fa-solid fa-bolt"></i><span>Ejecutar automatización</span>
-      </button>
-      <p class="run-hint" id="runHint"><i class="fa-solid fa-triangle-exclamation"></i> Selecciona al menos un proceso (Flowcards/Temas) y un medio antes de ejecutar.</p>
-      <p class="etiqueta">— IA: Groq · __GROQ_MODEL__ &middot; Flowcards (máx 3 palabras clave) | Temas del Día (máx 25 caracteres).</p>
-    </section>
-
-    <div class="stack">
       <!-- 02 · EJECUCIÓN -->
       <section class="panel" aria-labelledby="progTag">
         <div class="panel-tag" id="progTag">
@@ -1062,29 +1150,59 @@ button{font-family:inherit}
           <div class="fill" id="barFill"></div>
         </div>
 
+        <div class="stepper" aria-hidden="true">
+          <span class="step"><i class="fa-solid fa-satellite-dish"></i>EXTRACCIÓN</span>
+          <span class="step"><i class="fa-solid fa-brain"></i>ANÁLISIS IA</span>
+          <span class="step"><i class="fa-solid fa-file-excel"></i>EXCEL</span>
+          <span class="step"><i class="fa-solid fa-flag-checkered"></i>LISTO</span>
+        </div>
+
         <div class="metrics">
-          <div class="metric"><span class="lbl">Categorías</span><b id="mCats">0</b></div>
+          <div class="metric"><span class="lbl">Secciones</span><b id="mCats">0</b></div>
           <div class="metric"><span class="lbl">Archivos</span><b id="mFiles">0</b></div>
           <div class="metric"><span class="lbl">Motor IA</span><b id="mAi" class="small">Groq · __GROQ_MODEL__</b></div>
         </div>
+      </section>
+    </aside>
 
-        <div class="stepper" aria-hidden="true">
-          <span class="step"><i class="fa-solid fa-satellite-dish"></i>EXTRACCIÓN</span><span class="st-arrow">→</span>
-          <span class="step"><i class="fa-solid fa-brain"></i>ANÁLISIS IA</span><span class="st-arrow">→</span>
-          <span class="step"><i class="fa-solid fa-file-excel"></i>EXCEL</span><span class="st-arrow">→</span>
-          <span class="step"><i class="fa-solid fa-flag-checkered"></i>LISTO</span>
+    <div class="content">
+      <!-- 03 · RADAR · TEMAS DEL DÍA -->
+      <section class="panel p-radar" aria-labelledby="topicsTag">
+        <div class="panel-head-row">
+          <div class="panel-tag" id="topicsTag"><span class="num">03</span> Radar editorial</div>
+          <span class="topics-updated" id="topicsUpdated">RADAR · SIN DATOS</span>
         </div>
+
+        <div class="topics-tabs" role="tablist">
+          <button class="ttab active" data-tab="El Tiempo" role="tab"><i class="star">★</i> Temas · El Tiempo <span class="tcount">0</span></button>
+          <button class="ttab" data-tab="Portafolio" role="tab"><i class="star">★</i> Temas · Portafolio <span class="tcount">0</span></button>
+          <button class="ttab" data-tab="flowcards" role="tab"><i class="fa-solid fa-layer-group"></i> Flowcards <span class="tcount">0</span></button>
+        </div>
+
+        <p class="criterio" id="topicsCriterio" hidden></p>
+        <ol class="topics-list is-empty" id="topicsList"></ol>
       </section>
 
-      <!-- 03 · CONSOLA -->
+      <!-- 04 · ARCHIVOS -->
+      <section class="panel" aria-labelledby="filesTag">
+        <div class="panel-head-row">
+          <div class="panel-tag" id="filesTag"><span class="num">04</span> Archivos generados</div>
+          <button class="btn-ghost" id="downloadAllBtn" hidden>
+            <i class="fa-solid fa-file-zipper"></i> Descargar todos
+          </button>
+        </div>
+        <div id="filesZone"></div>
+      </section>
+
+      <!-- 05 · CONSOLA -->
       <section class="panel p-terminal" aria-labelledby="termTag">
-        <div class="panel-tag" id="termTag"><span class="num">03</span> Consola de ejecución</div>
+        <div class="panel-tag" id="termTag"><span class="num">05</span> Consola de ejecución</div>
         <div class="term-head">
           <div class="dots" aria-hidden="true"><span class="r"></span><span class="y"></span><span class="g"></span></div>
           <div class="term-title"><i class="fa-solid fa-terminal"></i>flowcats@render: ~/logs</div>
           <div class="term-actions">
             <span class="log-count" id="logCount">0 líneas</span>
-            <button class="term-btn" id="copyLogsBtn"><i class="fa-solid fa-copy"></i> COPIAR LOGS</button>
+            <button class="term-btn" id="copyLogsBtn"><i class="fa-solid fa-copy"></i> COPIAR</button>
             <button class="term-btn" id="clearLogsBtn"><i class="fa-solid fa-broom"></i> LIMPIAR</button>
           </div>
         </div>
@@ -1093,40 +1211,11 @@ button{font-family:inherit}
       </section>
     </div>
   </div>
-
-  <div class="grid-bottom">
-    <!-- 04 · ARCHIVOS -->
-    <section class="panel" aria-labelledby="filesTag">
-      <div class="panel-head-row">
-        <div class="panel-tag" id="filesTag"><span class="num">04</span> Archivos generados</div>
-        <button class="btn-ghost" id="downloadAllBtn" hidden>
-          <i class="fa-solid fa-file-zipper"></i> Descargar todos
-        </button>
-      </div>
-      <div id="filesZone"></div>
-    </section>
-
-    <!-- 05 · TEMAS DEL DÍA -->
-    <section class="panel" aria-labelledby="topicsTag">
-      <div class="panel-head-row">
-        <div class="panel-tag" id="topicsTag"><span class="num">05</span> Temas del día · radar editorial</div>
-        <span class="topics-updated" id="topicsUpdated">RADAR · SIN DATOS</span>
-      </div>
-
-      <div class="topics-tabs" role="tablist">
-        <button class="ttab active" data-tab="top" role="tab"><i class="star">★</i> Top 8 del día <span class="tcount">0</span></button>
-        <button class="ttab" data-tab="El Tiempo" role="tab">El Tiempo <span class="tcount">0</span></button>
-        <button class="ttab" data-tab="Portafolio" role="tab">Portafolio <span class="tcount">0</span></button>
-      </div>
-
-      <ol class="topics-list is-empty" id="topicsList"></ol>
-    </section>
-  </div>
 </main>
 
 <footer class="footer">
   <p class="f-quote">“Escrito a máquina, olfateado por un gato.” — la primera regla de la casa.</p>
-  <p class="f-meta"><b>Flowcats v2.0</b> · FastAPI ⚡ Render · Groq __GROQ_MODEL__ · © 2026 — Automatización editorial SEO</p>
+  <p class="f-meta"><b>Flowcats v3.0</b> · FastAPI ⚡ Render · Groq __GROQ_MODEL__ · © 2026 — Automatización editorial SEO</p>
 </footer>
 
 <!-- Toasts -->
@@ -1136,7 +1225,7 @@ button{font-family:inherit}
 <script>
 'use strict';
 /* ============================================================
-   FLOWCATS v2.0 · Consola web
+   FLOWCATS v3.0 · Consola web
    Contrato backend FastAPI:
      POST /api/run  ·  GET /api/status (poll 1200ms)  ·  GET /api/download/{filename}
    Compatibilidad: si el status incluye "topics", alimenta el Radar Editorial.
@@ -1162,7 +1251,6 @@ function cacheEls(){
   els.aiBadge=$('#aiBadge');      els.serverPill=$('#serverPill');
   els.recBadge=$('#recBadge');    els.syncTime=$('#syncTime');
   els.runBtn=$('#runBtn');        els.runHint=$('#runHint');
-  els.amp=$('#ampToggle');        els.ampRow=$('#ampRow');
   els.pctNum=$('#pctNum');        els.barFill=$('#barFill');
   els.barWrap=$('#barWrap');      els.actionText=$('#actionText');
   els.elapsed=$('#elapsed');
@@ -1171,6 +1259,7 @@ function cacheEls(){
   els.clearBtn=$('#clearLogsBtn');els.jumpBtn=$('#jumpBtn');    els.logCount=$('#logCount');
   els.filesZone=$('#filesZone');  els.downloadAll=$('#downloadAllBtn');
   els.topicsList=$('#topicsList');els.topicsUpdated=$('#topicsUpdated');
+  els.topicsCriterio=$('#topicsCriterio');
   els.tickerTrack=$('#tickerTrack');
   els.mastDate=$('#mastDate');    els.mastEdition=$('#mastEdition');
   els.stepperSteps=$$('.stepper .step');
@@ -1245,10 +1334,34 @@ const TOPICS_PF = [
   {t:'El Dorado inaugura su nueva terminal de carga aérea',                            c:'EMPRESAS',  h:72, k:['el dorado','logística','carga'], d:'2026-11-04', hr:'11:15 AM'},
 ].map(x => ({ ...x, s:'Portafolio' }));
 
-const TOPICS_TOP = [
-  TOPICS_ET[0], TOPICS_PF[0], TOPICS_ET[1], TOPICS_PF[1],
-  TOPICS_ET[2], TOPICS_ET[3], TOPICS_PF[2], TOPICS_ET[4],
-];
+const DEMO_TEMAS = {
+  'El Tiempo': [
+    ['Reforma tributaria', 'Es la decisión con mayor impacto nacional: toca el bolsillo de todos los asalariados y supera a la #2 por su efecto inmediato.'],
+    ['Alerta por lluvias', 'Riesgo para la vida y la movilidad en varias regiones; va detrás de la reforma porque su alcance es regional.'],
+    ['Dólar rompe barrera', 'Movimiento histórico del tipo de cambio con efecto en precios; menos urgente que la alerta climática.'],
+    ['Dengue se duplica', 'Tema de salud pública en ascenso; pesa menos que el dólar por estar concentrado en zonas específicas.'],
+    ['Nómina de la Selección', 'Alto interés de audiencia, pero sin impacto material en la vida diaria frente a las notas superiores.'],
+    ['Cierres en la Caracas', 'Afecta a Bogotá a diario; queda aquí por ser de alcance local.'],
+    ['IA en universidades', 'Debate relevante a mediano plazo, sin urgencia hoy.'],
+    ['Cartel Estéreo Picnic', 'Nota de entretenimiento con buen tráfico, la de menor peso informativo del día.'],
+  ],
+  'Portafolio': [
+    ['Ecopetrol ajusta plan', 'Afecta a la mayor empresa del país y a las finanzas públicas; supera a Bancolombia por su peso fiscal.'],
+    ['Bancolombia sorprende', 'Resultados que mueven el mercado bursátil; menos alcance que Ecopetrol.'],
+    ['Cambios en subsidios VIS', 'Impacto directo en compradores de vivienda; va detrás de los grandes emisores.'],
+    ['Café exporta más', 'Buena noticia sectorial con efecto en regiones cafeteras.'],
+    ['Startups levantan US$120M', 'Señal positiva del ecosistema emprendedor, de alcance más acotado.'],
+    ['Nueva terminal de carga', 'Infraestructura relevante para logística, la de menor urgencia del día.'],
+  ],
+};
+const TOPICS_TEMAS = Object.fromEntries(Object.entries(DEMO_TEMAS).map(([medio, rows]) => {
+  const src = medio === 'El Tiempo' ? TOPICS_ET : TOPICS_PF;
+  return [medio, rows.map(([t, why], i) => ({ ...src[i % src.length], o:src[i % src.length].t, t, why, r:i + 1, s:medio }))];
+}));
+const DEMO_CRITERIO = {
+  'El Tiempo': 'Se priorizó el impacto económico directo en los hogares y el alcance nacional sobre las notas regionales y de entretenimiento.',
+  'Portafolio': 'Pesan más las decisiones de los grandes emisores y su efecto fiscal que las noticias sectoriales.',
+};
 
 /* ============================================================
    MOCK SERVER · simulación del backend FastAPI (?demo o fallback)
@@ -1263,7 +1376,7 @@ const MockServer = (() => {
     running:false, progress:0,
     status:'Sistema en espera · listo para ejecutar',
     groq_active:true, files:[], topics:{},
-    logs:['[✓] Flowcats v2.0 inicializado en Render.','[*] Esperando instrucciones del operador...'],
+    logs:['[✓] Flowcats v3.0 inicializado en Render.','[*] Esperando instrucciones del operador...'],
   };
   let timers = [];
   const rand = (a,b) => Math.floor(a + Math.random() * (b - a));
@@ -1276,7 +1389,7 @@ const MockServer = (() => {
     snap = {
       running:true, progress:0, status:'Inicializando workers en la nube...',
       groq_active: Math.random() > 0.12, files:[],
-      topics:{ top:[], 'El Tiempo':[], 'Portafolio':[] },
+      topics:{ 'El Tiempo':[], 'Portafolio':[], flowcards:[], criterio:{} },
       logs:[],
     };
     const events = buildEvents(payload);
@@ -1293,6 +1406,7 @@ const MockServer = (() => {
     if (ev.p != null) snap.progress = ev.p;
     if (ev.action) snap.status = ev.action;
     if (ev.tpKey) snap.topics[ev.tpKey] = ev.tpVal;
+    if (ev.crit) snap.topics.criterio = { ...snap.topics.criterio, ...ev.crit };
     if (ev.done){
       snap.running = false; snap.progress = 100;
       snap.status = 'Proceso completado exitosamente';
@@ -1302,16 +1416,16 @@ const MockServer = (() => {
 
   function buildEvents(payload){
     const sources = payload.selected_sources || [];
-    const amp = !!payload.include_amp;
     const jobs = [];
     if (sources.includes('El Tiempo'))  jobs.push({ src:'El Tiempo',  items:ET_CATS });
     if (sources.includes('Portafolio')) jobs.push({ src:'Portafolio', items:PF_GROUPS });
 
     const totalItems = jobs.reduce((a,j) => a + j.items.length, 0) || 1;
-    const units = totalItems + (amp ? jobs.length : 0);
+    const units = totalItems;
     let done = 0;
     const nextP = () => Math.min(88, 8 + Math.round(80 * (++done / units)));
     const ev = [];
+    let fc = [];
 
     ev.push({ log:'=== INICIANDO PROCESO EN RENDER WEB ===', p:2, action:'Inicializando workers en la nube...', wait:rand(350,550) });
     ev.push({ log:'[*] Autenticando con Groq Cloud (__GROQ_MODEL__)...', p:4, wait:rand(380,620) });
@@ -1329,21 +1443,17 @@ const MockServer = (() => {
           ev.push({ log:'[✓] Respuesta recuperada tras reintento', wait:rand(240,420) });
         }
       });
-      if (amp){
-        const ok = rand(11, 18);
-        ev.push({ log:`[*] Validando URLs AMP de ${job.src} (Google Accelerated Mobile Pages)...`,
-                  action:`Validando URLs AMP · ${job.src}`, p:nextP(), wait:rand(300,520) });
-        ev.push({ log:`[✓] ${ok}/${ok} URLs AMP verificadas correctamente`, wait:rand(240,420) });
-      }
       ev.push({ log:`[+] Archivo ${job.src}.xlsx generado con ${job.items.length * rand(3,5)} flowcards SEO.`,
                 action:`Empaquetando ${job.src}.xlsx`,
-                tpKey:job.src, tpVal:(job.src === 'El Tiempo' ? TOPICS_ET : TOPICS_PF),
+                tpKey:'flowcards', tpVal:(fc = [...fc, ...(job.src === 'El Tiempo' ? TOPICS_ET : TOPICS_PF)].map(x => ({ ...x, o:x.t }))),
                 wait:rand(360,560) });
     });
 
     ev.push({ log:'[*] Sintetizando tendencias del día con IA...', p:92, action:'Generando TEMAS DEL DÍA...', wait:rand(520,820) });
-    ev.push({ log:'[+] Archivo TEMAS DEL DÍA.xlsx generado con 8 temas clave.', p:98,
-              action:'Levantando el radar editorial...', tpKey:'top', tpVal:TOPICS_TOP, wait:rand(420,640) });
+    jobs.forEach(job => ev.push({ log:`[+] Temas del Día ${job.src}: ${TOPICS_TEMAS[job.src].length} puestos con motivo.`, p:96,
+              action:`Armando Temas del Día · ${job.src}`, tpKey:job.src, tpVal:TOPICS_TEMAS[job.src],
+              crit:{ [job.src]: DEMO_CRITERIO[job.src] }, wait:rand(420,640) }));
+    ev.push({ log:'[+] Archivo TEMAS DEL DÍA.xlsx generado.', p:98, action:'Guardando TEMAS DEL DÍA.xlsx...', wait:rand(300,500) });
     ev.push({ log:'=== PROCESO COMPLETADO EXITOSAMENTE ===', p:100, action:'Proceso completado exitosamente', done:true, wait:320 });
     return ev;
   }
@@ -1352,7 +1462,8 @@ const MockServer = (() => {
     return Promise.resolve({
       running:snap.running, progress:snap.progress, status:snap.status,
       groq_active:snap.groq_active, files:[...snap.files], logs:[...snap.logs],
-      topics:{ top:[...(snap.topics.top||[])], 'El Tiempo':[...(snap.topics['El Tiempo']||[])], 'Portafolio':[...(snap.topics['Portafolio']||[])] },
+      topics:{ 'El Tiempo':[...(snap.topics['El Tiempo']||[])], 'Portafolio':[...(snap.topics['Portafolio']||[])],
+               flowcards:[...(snap.topics.flowcards||[])], criterio:{ ...(snap.topics.criterio||{}) } },
     });
   }
 
@@ -1414,7 +1525,7 @@ const Ticker = (() => {
   function set(items){
     const arr = (items && items.length) ? items : [
       { c:'SISTEMA', t:'En espera de la primera extracción — el radar editorial se llenará solo' },
-      { c:'FLOWCATS', t:'FastAPI · Render · Groq __GROQ_MODEL__ · v2.0 Web' },
+      { c:'FLOWCATS', t:'FastAPI · Render · Groq __GROQ_MODEL__ · v3.0 Web' },
     ];
     const html = arr.map(it =>
       `<span class="tk"><b>${escapeHtml(it.c)}</b>${escapeHtml(it.t)}<span class="tk-dot">◆</span></span>`).join('');
@@ -1428,9 +1539,11 @@ const Ticker = (() => {
    05 · RADAR EDITORIAL (Temas del día)
    ============================================================ */
 const Topics = (() => {
-  const TABS = ['top', 'El Tiempo', 'Portafolio'];
-  let store = { top:[], 'El Tiempo':[], 'Portafolio':[] };
-  let active = 'top';
+  const TABS = ['El Tiempo', 'Portafolio', 'flowcards'];
+  const empty = () => ({ 'El Tiempo':[], 'Portafolio':[], flowcards:[], criterio:{} });
+  let store = empty();
+  let active = 'El Tiempo';
+  let userPicked = false;
   const pad2 = n => String(n).padStart(2, '0');
 
   function renderTabs(){
@@ -1441,51 +1554,73 @@ const Topics = (() => {
     });
   }
 
+  function timeOf(t){
+    const s = (t.d && t.hr) ? `${t.d} · ${t.hr}` : (t.hr || t.d || '');
+    return s ? `<span class="topic-time"><i class="fa-regular fa-clock"></i> ${escapeHtml(s)}</span>` : '';
+  }
+
+  function linkOf(t){
+    return t.u ? `<a class="topic-link" href="${escapeHtml(t.u)}" target="_blank" rel="noopener noreferrer">Abrir nota <i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : '';
+  }
+
+  function temaCard(t, i){
+    const pos = Number(t.r) || i + 1;
+    const len = [...(t.t || '')].length;
+    const orig = t.o && t.o !== t.t ? `<p class="topic-orig">${escapeHtml(t.o)}</p>` : '';
+    const why = t.why ? `<p class="topic-why"><b>Por qué va de ${pos}°</b>${escapeHtml(t.why)}</p>` : '';
+    return `<li class="topic-row${pos <= 3 ? ' podium' : ''}" style="--d:${i * 60}ms">
+      <span class="topic-rank">${pad2(pos)}</span>
+      <div class="topic-main">
+        <div class="topic-head">
+          <h4 class="topic-title">${escapeHtml(t.t)}</h4>
+          <span class="topic-len" title="Caracteres del titular (máx. 25)">${len}c</span>
+          ${linkOf(t)}
+        </div>
+        ${orig}
+        <div class="topic-meta"><span class="tag">${escapeHtml(t.c || '—')}</span>${timeOf(t)}</div>
+        ${why}
+      </div>
+    </li>`;
+  }
+
+  function flowCard(t, i){
+    const cls = (t.s === 'Portafolio') ? 'pf' : 'et';
+    return `<li class="fc-row" style="--d:${i * 40}ms">
+      <span class="fc-cat">${escapeHtml(t.c || '—')}</span>
+      <div class="topic-main">
+        <div class="topic-head">
+          <h4 class="topic-title">${escapeHtml(t.t)}</h4>
+          ${linkOf(t)}
+        </div>
+        ${t.o && t.o !== t.t ? `<p class="topic-orig">${escapeHtml(t.o)}</p>` : ''}
+        <div class="topic-meta"><span class="topic-src ${cls}">${escapeHtml(t.s || '')}</span>${timeOf(t)}</div>
+      </div>
+    </li>`;
+  }
+
   function renderList(){
     const list = store[active] || [];
     const ul = els.topicsList;
+    const crit = active !== 'flowcards' ? (store.criterio || {})[active] : '';
+    els.topicsCriterio.hidden = !crit;
+    els.topicsCriterio.innerHTML = crit ? `<b>Criterio del día</b>${escapeHtml(crit)}` : '';
     ul.classList.toggle('is-empty', !list.length);
+    ul.classList.toggle('is-flow', active === 'flowcards');
     if (!list.length){
+      const what = active === 'flowcards' ? 'las Flowcards' : `los 8 Temas del Día de ${active}`;
       ul.innerHTML = `<li class="topics-empty">${State.running
-        ? 'Radar sintonizando… los temas aterrizan aquí mientras el gato redacta.'
-        : 'Ejecuta la automatización para levantar el radar editorial de hoy.'}</li>`;
+        ? `Radar sintonizando… ${what} aterrizan aquí al terminar.`
+        : `Ejecuta la automatización para ver ${what}, del más importante al menos importante.`}</li>`;
       return;
     }
-    ul.innerHTML = list.map((t, i) => {
-      const cls = (t.s === 'Portafolio') ? 'pf' : 'et';
-      const keys = (t.k || []).map(k => `<span>#${escapeHtml(k)}</span>`).join('');
-      const timeStr = (t.d && t.hr) ? `${escapeHtml(t.d)} · ${escapeHtml(t.hr)}` : (t.hr || t.d || '');
-      const timeBadge = timeStr ? `<span class="topic-time" title="Fecha real de publicación: ${timeStr}"><i class="fa-regular fa-clock"></i> ${timeStr}</span>` : '';
-      const titleHtml = t.u
-        ? `<a href="${escapeHtml(t.u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t.t)}</a>`
-        : escapeHtml(t.t);
-      const why = t.why ? `<p class="topic-why"><b>Por qué va de ${escapeHtml(String(t.r || i + 1))}°:</b> ${escapeHtml(t.why)}</p>` : '';
-      return `<li class="topic-row" style="--d:${i * 70}ms">
-        <span class="topic-rank">${pad2(t.r || i + 1)}</span>
-        <div class="topic-main">
-          <h4 class="topic-title">${titleHtml}</h4>
-          <div class="topic-meta">
-            <span class="tag">${escapeHtml(t.c || '—')}</span>
-            <span class="topic-src ${cls}">${escapeHtml(t.s || '')}</span>
-            ${timeBadge}
-            <span class="heat"><i style="width:${Math.min(100, t.h || 0)}%"></i></span>
-            <span class="heat-num">${t.h || 0}</span>
-          </div>
-          ${why}
-          ${keys ? `<div class="topic-keys">${keys}</div>` : ''}
-        </div>
-      </li>`;
-    }).join('');
+    ul.innerHTML = list.map(active === 'flowcards' ? flowCard : temaCard).join('');
   }
 
   function tickerItems(){
-    const src = store.top.length ? store.top
-              : store['El Tiempo'].length ? store['El Tiempo']
-              : store['Portafolio'];
-    return src.map(t => ({ c:t.c, t:t.t }));
+    return [...store['El Tiempo'], ...store['Portafolio'], ...store.flowcards].map(t => ({ c:t.s || t.c, t:t.o || t.t }));
   }
 
-  /** Recibe s.topics desde /api/status (si el backend lo incluye) */
+  /** Recibe s.topics desde /api/status */
   function update(obj){
     if (!obj || typeof obj !== 'object') return;
     let changed = false;
@@ -1495,7 +1630,12 @@ const Topics = (() => {
         changed = true;
       }
     });
+    const crit = obj.criterio || {};
+    if (JSON.stringify(crit) !== JSON.stringify(store.criterio)){ store.criterio = crit; changed = true; }
     if (changed){
+      if (!userPicked){   // Temas del Día manda: se muestra la primera pestaña con datos
+        active = TABS.find(k => (store[k] || []).length) || active;
+      }
       renderTabs();
       renderList();
       els.topicsUpdated.textContent = 'RADAR · ' + new Date().toLocaleTimeString('es-CO', { hour12:false });
@@ -1504,7 +1644,8 @@ const Topics = (() => {
   }
 
   function reset(){
-    store = { top:[], 'El Tiempo':[], 'Portafolio':[] };
+    store = empty();
+    userPicked = false;
     renderTabs();
     renderList();
     els.topicsUpdated.textContent = 'RADAR · SIN DATOS';
@@ -1514,6 +1655,7 @@ const Topics = (() => {
   function bind(){
     $$('.ttab').forEach(b => b.addEventListener('click', () => {
       active = b.dataset.tab;
+      userPicked = true;
       renderTabs();
       renderList();
     }));
@@ -1818,8 +1960,6 @@ function setRunningLock(on){
     c.querySelector('input').disabled = on;
     c.classList.toggle('locked', on);
   });
-  els.amp.disabled = on;
-  els.ampRow.classList.toggle('locked', on);
 }
 
 function setRunButton(running){
@@ -1883,7 +2023,7 @@ function applyStatus(s){
   updateAiBadge(s.groq_active !== false);
   if (Array.isArray(s.logs)) appendLogs(s.logs);
   if (s.topics) Topics.update(s.topics);
-  els.mCats.textContent = State.rawLogs.filter(l => /^\[\*\] \[\d+\//.test(l)).length;
+  els.mCats.textContent = State.rawLogs.filter(l => /^\[\*\] \[\d+\/|buscando noticias para|armando Temas del Día/.test(l)).length;
 
   /* Indicadores de barra de estado */
   els.recBadge.hidden = !State.running;
@@ -1931,7 +2071,6 @@ async function runFlow(){
     const res = await API.run({
       selected_sources: sources,
       process_type: getProcessType(),
-      include_amp: els.amp.checked,
     });
 
     /* Reset de la corrida */

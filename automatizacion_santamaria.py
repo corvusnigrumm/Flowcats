@@ -331,14 +331,6 @@ def parse_pubdate(pubdate_str: str):
     hora_12 = dt_col.strftime("%I:%M %p").lstrip("0")
     return dt_col.strftime("%Y-%m-%d"), hora_12, dt_col.timestamp()
 
-def make_amp_url(url: str, url_base: str) -> str:
-    """Inserta /amp/ en la URL específica del diario."""
-    if not url:
-        return url
-    target = url_base + "/"
-    amp_target = url_base + "/amp/"
-    return url.replace(target, amp_target, 1)
-
 
 def analyze_seo_potential(article: dict) -> dict:
     """Asigna un puntaje heuristico de potencial SEO/tendencia para El Tiempo."""
@@ -428,6 +420,11 @@ def analyze_seo_potential(article: dict) -> dict:
 def load_dotenv_simple():
     """Carga variables desde el archivo .env si existe."""
     env_paths = [".env", os.path.join(os.path.dirname(__file__), ".env")]
+    if getattr(sys, "frozen", False):
+        # En el .exe, __file__ apunta a la carpeta temporal de PyInstaller: buscar el .env junto al
+        # ejecutable y en la carpeta del proyecto (dist/..). La clave nunca se empaqueta en el .exe.
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        env_paths += [os.path.join(exe_dir, ".env"), os.path.join(os.path.dirname(exe_dir), ".env")]
     for p in env_paths:
         if os.path.exists(p):
             try:
@@ -803,7 +800,6 @@ def collect_temas_candidates(medio: str) -> list[dict]:
         url = art["art_url"]
         art.update({
             "url_original": url,
-            "url_amp": make_amp_url(url, url_base),
             "medio": medio,
             "source_name": medio,
             "es_de_hoy": art["fecha"] == today,
@@ -860,6 +856,7 @@ Hoy es {now:%Y-%m-%d} y son las {now:%I:%M %p} en Bogotá. Estas son TODAS las n
 {listado}
 
 TAREA: compara las notas ENTRE SÍ y arma el orden de 'Temas del Día': cuál va de primera, de segunda, de tercera... hasta el puesto {wanted}.
+ORDEN OBLIGATORIO: el puesto 1 es la nota MÁS importante del día y el puesto {wanted} la MENOS importante de las elegidas. La importancia baja a medida que sube el número del puesto.
 
 CRITERIOS, en orden de peso:
 1. Impacto: a cuántas personas afecta y qué tan grave o trascendente es (país, bolsillo, seguridad, salud, instituciones).
@@ -902,6 +899,12 @@ Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lis
     if not picked:
         print(f"   [!] El ranking de la IA para {medio} no traía ids válidos; se usa el heurístico.")
         return None
+    # Seguro de orden: el puesto 1 debe ser el de MÁS peso. Si la IA numeró al revés
+    # (el primer puesto pesa menos que el último), se invierte la lista.
+    if len(picked) > 1 and picked[0]["puntaje"] < picked[-1]["puntaje"]:
+        print(f"   [i] {medio}: la IA numeró los puestos al revés (puesto 1 = {picked[0]['puntaje']} pts, "
+              f"último = {picked[-1]['puntaje']} pts); se corrige para dejar lo más importante arriba.")
+        picked.reverse()
     return picked, _plain_text(data.get("criterio_general", ""), 400), model
 
 
@@ -1061,7 +1064,8 @@ def _fill_temas_sheet(ws, ranking: dict) -> None:
     for pos in range(1, TEMAS_TOTAL + 1):
         row = TEMAS_FIRST_ROW + pos - 1
         art = items[pos - 1] if pos <= len(items) else None
-        url = (art.get("url_amp") or art.get("url_original", "")) if art else ""
+        # Temas del Día siempre enlaza la nota canónica.
+        url = art.get("url_original", "") if art else ""
         values = [
             pos,
             f"=+LEN(C{row})",
@@ -1434,13 +1438,11 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             cat_map = {"Columnistas": "Opinion", "Editorial": "Opinion", "Cartas": "Opinion", "Caricaturas": "Opinion"}
             categoria = cat_map.get(item_data["cat_raw"], label)
         titulo_3 = clean_and_format_title(item_data["titulo_raw"])
-        url_amp  = make_amp_url(art_url, url_base)
 
         medio_name = "El Tiempo" if "eltiempo" in url_base.lower() else "Portafolio"
         article_data = {
             "titulo_3":     titulo_3,
             "titulo_raw":   item_data["titulo_raw"],
-            "url_amp":      url_amp,
             "url_original": art_url,
             "categoria":    categoria,
             "fecha":        item_data["fecha"],
@@ -1508,7 +1510,7 @@ def thin_border():
     s = Side(style="thin", color="B0BEC5")
     return Border(left=s, right=s, top=s, bottom=s)
 
-def export_to_excel(articles: list, output_path: str, book_name: str, include_amp: bool = True) -> None:
+def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = book_name
@@ -1517,10 +1519,8 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
     ws.row_dimensions[1].height = 25
 
     is_el_tiempo = book_name == "El Tiempo"
-    if include_amp:
-        encabezados = ["✔", "Titulo", "URL SIN AMP", "CATEGORÍA", "Fecha", "URL AMP", "Resumen"]
-    else:
-        encabezados = ["✔", "Titulo", "URL SIN AMP", "CATEGORÍA", "Fecha", "Resumen"]
+    # "URL SIN AMP" se conserva como encabezado: flowcards_marfeel.py lo usa para leer las URLs.
+    encabezados = ["✔", "Titulo", "URL SIN AMP", "CATEGORÍA", "Fecha", "Resumen"]
     if is_el_tiempo:
         encabezados.extend(["POTENCIAL", "PUNTAJE SEO", "MOTIVO SEO", "KEYWORD", "FUENTE ANALISIS"])
 
@@ -1554,9 +1554,6 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
     for r, art in enumerate(sorted_arts, 2):
         relleno = fill_a if r % 2 == 0 else fill_b
         fecha_hora = f"{art['fecha']}  {art['hora']}"
-
-        # col_offset: cuando no hay AMP, las columnas a partir de Resumen se desplazan -1
-        amp_shift = 0 if include_amp else -1
 
         ca = ws.cell(row=r, column=1, value="")
         ca.border = thin_border()
@@ -1593,20 +1590,8 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
         ce.font = Font(name="Century Gothic", size=10)
         ce.alignment = Alignment(horizontal="center", vertical="center")
 
-        # Columna URL AMP (solo si include_amp=True)
-        if include_amp:
-            cf = ws.cell(row=r, column=6, value=art["url_amp"])
-            cf.border = thin_border()
-            cf.fill = relleno
-            cf.alignment = Alignment(horizontal="left", vertical="center")
-            if art["url_amp"]:
-                cf.hyperlink = art["url_amp"]
-                cf.font = Font(name="Century Gothic", color="1565C0", underline="single", size=10)
-            else:
-                cf.font = Font(name="Century Gothic", size=10)
-
-        # Columna Resumen: col 7 con AMP, col 6 sin AMP
-        cg = ws.cell(row=r, column=7 + amp_shift, value=art.get("resumen", ""))
+        # Columna Resumen
+        cg = ws.cell(row=r, column=6, value=art.get("resumen", ""))
         cg.border = thin_border()
         cg.fill = relleno
         cg.font = Font(name="Century Gothic", size=9, color="424242")
@@ -1625,31 +1610,31 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
             elif seo_level == "Bajo":
                 level_color = "6D4C41"
 
-            ch = ws.cell(row=r, column=8 + amp_shift, value=seo_level)
+            ch = ws.cell(row=r, column=7, value=seo_level)
             ch.border = thin_border()
             ch.fill = relleno
             ch.font = Font(name="Century Gothic", bold=True, size=10, color=level_color)
             ch.alignment = Alignment(horizontal="center", vertical="center")
 
-            ci = ws.cell(row=r, column=9 + amp_shift, value=seo_score)
+            ci = ws.cell(row=r, column=8, value=seo_score)
             ci.border = thin_border()
             ci.fill = relleno
             ci.font = Font(name="Century Gothic", bold=True, size=10)
             ci.alignment = Alignment(horizontal="center", vertical="center")
 
-            cj = ws.cell(row=r, column=10 + amp_shift, value=seo_reason)
+            cj = ws.cell(row=r, column=9, value=seo_reason)
             cj.border = thin_border()
             cj.fill = relleno
             cj.font = Font(name="Century Gothic", size=9, color="424242")
             cj.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-            ck = ws.cell(row=r, column=11 + amp_shift, value=art.get("keyword_objetivo", ""))
+            ck = ws.cell(row=r, column=10, value=art.get("keyword_objetivo", ""))
             ck.border = thin_border()
             ck.fill = relleno
             ck.font = Font(name="Century Gothic", size=9, color="424242")
             ck.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-            cl = ws.cell(row=r, column=12 + amp_shift, value=art.get("analysis_source", "Heuristico"))
+            cl = ws.cell(row=r, column=11, value=art.get("analysis_source", "Heuristico"))
             cl.border = thin_border()
             cl.fill = relleno
             cl.font = Font(name="Century Gothic", bold=True, size=9, color="424242")
@@ -1684,23 +1669,13 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
     ws.column_dimensions["C"].width = 60
     ws.column_dimensions["D"].width = 28
     ws.column_dimensions["E"].width = 22
-    if include_amp:
-        ws.column_dimensions["F"].width = 65   # URL AMP
-        ws.column_dimensions["G"].width = 55   # Resumen
-        if is_el_tiempo:
-            ws.column_dimensions["H"].width = 16
-            ws.column_dimensions["I"].width = 14
-            ws.column_dimensions["J"].width = 42
-            ws.column_dimensions["K"].width = 24
-            ws.column_dimensions["L"].width = 18
-    else:
-        ws.column_dimensions["F"].width = 55   # Resumen (desplazado)
-        if is_el_tiempo:
-            ws.column_dimensions["G"].width = 16
-            ws.column_dimensions["H"].width = 14
-            ws.column_dimensions["I"].width = 42
-            ws.column_dimensions["J"].width = 24
-            ws.column_dimensions["K"].width = 18
+    ws.column_dimensions["F"].width = 55   # Resumen
+    if is_el_tiempo:
+        ws.column_dimensions["G"].width = 16
+        ws.column_dimensions["H"].width = 14
+        ws.column_dimensions["I"].width = 42
+        ws.column_dimensions["J"].width = 24
+        ws.column_dimensions["K"].width = 18
 
     try:
         wb.save(output_path)
@@ -1723,7 +1698,7 @@ def export_to_excel(articles: list, output_path: str, book_name: str, include_am
 # BLOQUE PRINCIPAL
 # ─────────────────────────────────────────────
 
-def run_scraper_selected(selected_sources=None, process_type: str = "both", include_amp: bool = True):
+def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     if not selected_sources:
         selected_sources = ["El Tiempo", "Portafolio"]
 
@@ -1815,7 +1790,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
 
             if articles:
                 if run_flowcards:
-                    export_to_excel(articles, out_path, site_name, include_amp=include_amp)
+                    export_to_excel(articles, out_path, site_name)
                     print(f"\n[+] Archivo {site_name}.xlsx generado exitosamente con {len(articles)} Flowcards en carpeta dist.")
             else:
                 print(f"\n[!] No se encontró artículos aptos para {site_name}.")
@@ -1846,7 +1821,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
 
         if p_articles:
             if run_flowcards:
-                export_to_excel(p_articles, p_out_path, "Portafolio", include_amp=include_amp)
+                export_to_excel(p_articles, p_out_path, "Portafolio")
                 print(f"\n[+] Archivo Portafolio.xlsx generado exitosamente con {len(p_articles)} Flowcards en carpeta dist.")
         else:
             print(f"\n[!] No se encontraron artículos aptos para Portafolio.")
@@ -1888,9 +1863,11 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both", incl
         "El Tiempo": (articles if run_flowcards else temas_por_medio.get("El Tiempo", [])) if run_el_tiempo else [],
         "Portafolio": (p_articles if run_flowcards else temas_por_medio.get("Portafolio", [])) if run_portafolio else [],
         "top": top_8,
+        "temas": {r["medio"]: r for r in rankings} if temas_media else {},
     }
 
 import threading
+import webbrowser
 
 try:
     import customtkinter as ctk
@@ -1901,460 +1878,554 @@ except (ImportError, ModuleNotFoundError):
     Image = None
     HAS_GUI = False
 
+_PCT_RE = re.compile(r'\(([0-9]+)%\)')
+_STAGE_RE = re.compile(r'Espere un momento,\s*(.+?)\s*\(\d+%\)')
+
+
 class RealtimeLog:
-    def __init__(self, tbox, progress_callback):
-        self.tbox = tbox
+    """Redirige print() a la consola de la GUI (thread-safe vía after) y reporta avance y etapa."""
+
+    def __init__(self, widget, progress_callback, stage_callback=None):
+        self.widget = widget
         self.progress_callback = progress_callback
-        
+        self.stage_callback = stage_callback
+
     def write(self, message):
-        if message:
-            self.tbox.after(0, self._insert_text, str(message))
-            import re
-            match = re.search(r'\(([0-9]+)%\)', str(message))
-            if match:
-                try:
-                    pct = int(match.group(1))
-                    if self.progress_callback:
-                        self.tbox.after(0, self.progress_callback, pct)
-                except Exception:
-                    pass
+        if not message:
+            return
+        text = str(message)
+        self.widget.after(0, self._insert_text, text)
+        stage = _STAGE_RE.search(text)
+        if stage and self.stage_callback:
+            label = stage.group(1).rstrip(".")
+            self.widget.after(0, self.stage_callback, label[:1].upper() + label[1:])
+        pct = _PCT_RE.search(text)
+        if pct and self.progress_callback:
+            self.widget.after(0, self.progress_callback, int(pct.group(1)))
+
+    @staticmethod
+    def _tag_for(line):
+        s = line.strip()
+        if not s:
+            return None
+        if s.startswith(("[ERROR]", "[!]", "ERROR")) or "Error" in s[:20]:
+            return "err"
+        if s.startswith("[+]") or "✔" in s or "Guardado" in s:
+            return "ok"
+        if s.startswith("---") or s.startswith("CRITERIO") or s.startswith("==="):
+            return "head"
+        if s.startswith("#") or s.startswith("[i]"):
+            return "info"
+        if s.startswith("Espere un momento"):
+            return "dim"
+        return None
 
     def _insert_text(self, message):
-        self.tbox.configure(state="normal")
-        self.tbox.insert("end", message)
-        self.tbox.see("end")
-        self.tbox.configure(state="disabled")
+        box = self.widget
+        box.configure(state="normal")
+        for line in message.splitlines(keepends=True):
+            tag = self._tag_for(line)
+            if tag:
+                box.insert("end", line, tag)
+            else:
+                box.insert("end", line)
+        box.see("end")
+        box.configure(state="disabled")
 
     def flush(self):
         pass
 
+
 _BaseAppClass = ctk.CTk if ctk is not None else object
 
+
 class FlowcatsApp(_BaseAppClass):
-    """
-    Interfaz Gráfica de Escritorio Flowcats v2.0
-    Diseño editorial Dark Slate idéntico a la versión Web.
-    """
+    """Interfaz de escritorio Flowcats: panel de control a la izquierda y resultados a la derecha."""
+
+    APP_VERSION = "v2.1"
+    OUTPUT_FILES = (
+        ("El Tiempo.xlsx", "Flowcards · El Tiempo", "#60A5FA"),
+        ("Portafolio.xlsx", "Flowcards · Portafolio", "#FBBF24"),
+        ("TEMAS DEL DÍA.xlsx", "Temas del Día (ambos medios)", "#00FA9A"),
+    )
+
+    # Paleta (misma línea editorial que la versión web)
+    C_BG0 = "#0B0F19"
+    C_BG1 = "#111827"
+    C_PANEL = "#161F30"
+    C_CARD = "#1A2438"
+    C_BORDER = "#22304A"
+    C_SPRING = "#00FA9A"
+    C_EMERALD = "#10B981"
+    C_PAPER = "#F2EEE3"
+    C_MUTED = "#94A3B8"
+    C_FAINT = "#64748B"
+    C_AMBER = "#FBBF24"
+    C_BLUE = "#3B82F6"
+    C_RED = "#F87171"
+    C_DARK_INK = "#070B14"
+
+    F_HEAD = "Century Gothic"
+    F_BODY = "Segoe UI"
+    F_MONO = "Consolas"
+
     def __init__(self):
         if not HAS_GUI or ctk is None:
             raise RuntimeError("CustomTkinter / Tkinter no está disponible.")
         super().__init__()
-        
-        # Paleta de colores editorial Web
-        self.C_BG0 = "#0B0F19"
-        self.C_BG1 = "#111827"
-        self.C_PANEL = "#161F30"
-        self.C_BORDER = "#22304A"
-        self.C_SPRING = "#00FA9A"
-        self.C_EMERALD = "#10B981"
-        self.C_PAPER = "#F2EEE3"
-        self.C_MUTED = "#94A3B8"
-        self.C_FAINT = "#64748B"
-        self.C_AMBER = "#FBBF24"
-        self.C_BLUE = "#3B82F6"
-        self.C_DARK_INK = "#070B14"
-
-        # Configuración de ventana principal
-        self.title("Flowcats v2.0 — Sala de Redacción Automatizada")
-        self.geometry("980x760")
-        self.minsize(880, 680)
-        self.configure(fg_color=self.C_BG0)
         ctk.set_appearance_mode("dark")
-        
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
 
-        # ── 1. CABECERA EDITORIAL (MASTHEAD) ──
-        self.header_frame = ctk.CTkFrame(
-            self,
-            fg_color=self.C_BG1,
-            corner_radius=10,
-            border_width=1,
-            border_color=self.C_BORDER
-        )
-        self.header_frame.grid(row=0, column=0, padx=18, pady=(16, 10), sticky="ew")
-        self.header_frame.grid_columnconfigure(1, weight=1)
+        self.title(f"Flowcats {self.APP_VERSION} — Sala de Redacción Automatizada")
+        self.geometry("1200x800")
+        self.minsize(1040, 680)
+        self.configure(fg_color=self.C_BG0)
+        self._set_window_icon()
 
-        # Logo / Stamp
-        try:
-            if getattr(sys, 'frozen', False):
-                base_path = sys._MEIPASS # type: ignore
-            else:
-                base_path = os.path.dirname(os.path.abspath(__file__))
-            
-            logo_path = os.path.join(base_path, "logo_flowcats.png")
-            if os.path.exists(logo_path):
-                logo_img = ctk.CTkImage(
-                    light_image=Image.open(logo_path),
-                    dark_image=Image.open(logo_path),
-                    size=(56, 56)
-                )
-                self.logo_label = ctk.CTkLabel(self.header_frame, image=logo_img, text="")
-            else:
-                self.logo_label = ctk.CTkLabel(self.header_frame, text="🐈‍⬛", font=("Segoe UI Emoji", 38))
-        except Exception:
-            self.logo_label = ctk.CTkLabel(self.header_frame, text="🐈‍⬛", font=("Segoe UI Emoji", 38))
-        self.logo_label.grid(row=0, column=0, rowspan=2, padx=(16, 12), pady=12)
-
-        # Título y Subtítulo
-        title_box = ctk.CTkFrame(self.header_frame, fg_color="transparent")
-        title_box.grid(row=0, column=1, rowspan=2, sticky="w", pady=10)
-
-        title_row = ctk.CTkFrame(title_box, fg_color="transparent")
-        title_row.pack(anchor="w")
-
-        self.title_label = ctk.CTkLabel(
-            title_row,
-            text="FLOWCATS",
-            font=("Century Gothic", 26, "bold"),
-            text_color=self.C_PAPER
-        )
-        self.title_label.pack(side="left")
-
-        self.ver_chip = ctk.CTkLabel(
-            title_row,
-            text="v2.0 DESKTOP",
-            font=("Consolas", 10, "bold"),
-            text_color=self.C_SPRING,
-            fg_color="#064E3B",
-            corner_radius=4,
-            padx=7,
-            pady=2
-        )
-        self.ver_chip.pack(side="left", padx=(10, 0))
-
-        self.subtitle_label = ctk.CTkLabel(
-            title_box,
-            text="SALA DE REDACCIÓN AUTOMATIZADA · NOTICIAS & FLOWCARDS SEO",
-            font=("Consolas", 9, "bold"),
-            text_color=self.C_FAINT
-        )
-        self.subtitle_label.pack(anchor="w", pady=(3, 0))
-
-        # Badge de Estado IA
-        self.ai_badge = ctk.CTkLabel(
-            self.header_frame,
-            text=f"⚡ Groq AI ({GROQ_MODEL.split('/')[-1]}) Activo",
-            font=("Consolas", 11, "bold"),
-            text_color="#6EE7B7",
-            fg_color="#064E3B",
-            corner_radius=6,
-            padx=12,
-            pady=6
-        )
-        self.ai_badge.grid(row=0, column=2, rowspan=2, padx=16, pady=12, sticky="e")
-
-        # ── 2. CUBIERTA / PANELES DE CONTROL (2 COLUMNAS) ──
-        self.deck_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.deck_frame.grid(row=1, column=0, padx=18, pady=0, sticky="ew")
-        self.deck_frame.grid_columnconfigure(0, weight=5)
-        self.deck_frame.grid_columnconfigure(1, weight=4)
-
-        # ── PANEL IZQUIERDO: CONFIGURACIÓN ──
-        self.cfg_panel = ctk.CTkFrame(
-            self.deck_frame,
-            fg_color=self.C_BG1,
-            corner_radius=10,
-            border_width=1,
-            border_color=self.C_BORDER
-        )
-        self.cfg_panel.grid(row=0, column=0, padx=(0, 8), pady=6, sticky="nsew")
-
-        cfg_tag = ctk.CTkLabel(
-            self.cfg_panel,
-            text="01 · CONFIGURACIÓN DE EXTRACCIÓN",
-            font=("Consolas", 10, "bold"),
-            text_color=self.C_SPRING
-        )
-        cfg_tag.pack(anchor="w", padx=16, pady=(12, 6))
-
-        # Tipos de proceso (Flowcards y Temas del Día)
-        mode_label = ctk.CTkLabel(
-            self.cfg_panel,
-            text="TIPO DE PROCESO",
-            font=("Consolas", 9, "bold"),
-            text_color=self.C_FAINT
-        )
-        mode_label.pack(anchor="w", padx=16, pady=(2, 4))
-
-        modes_box = ctk.CTkFrame(self.cfg_panel, fg_color="transparent")
-        modes_box.pack(fill="x", padx=16, pady=(0, 8))
-
-        self.flowcards_var = ctk.BooleanVar(value=True)
-        self.temas_var = ctk.BooleanVar(value=True)
-
-        self.flowcards_check = ctk.CTkCheckBox(
-            modes_box,
-            text="Flowcards SEO (máx 5 palabras)",
-            variable=self.flowcards_var,
-            font=("Century Gothic", 12, "bold"),
-            fg_color=self.C_EMERALD,
-            hover_color="#059669",
-            text_color=self.C_PAPER,
-            command=self.on_config_change
-        )
-        self.flowcards_check.pack(side="left", padx=(0, 16))
-
-        self.temas_check = ctk.CTkCheckBox(
-            modes_box,
-            text="Temas del Día (≤ 25c)",
-            variable=self.temas_var,
-            font=("Century Gothic", 12, "bold"),
-            fg_color=self.C_AMBER,
-            hover_color="#D97706",
-            text_color=self.C_PAPER,
-            command=self.on_config_change
-        )
-        self.temas_check.pack(side="left")
-
-        # Medios informativos
-        src_label = ctk.CTkLabel(
-            self.cfg_panel,
-            text="MEDIO INFORMATIVO",
-            font=("Consolas", 9, "bold"),
-            text_color=self.C_FAINT
-        )
-        src_label.pack(anchor="w", padx=16, pady=(4, 4))
-
-        sources_box = ctk.CTkFrame(self.cfg_panel, fg_color="transparent")
-        sources_box.pack(fill="x", padx=16, pady=(0, 8))
-
-        self.el_tiempo_var = ctk.BooleanVar(value=True)
-        self.portafolio_var = ctk.BooleanVar(value=True)
-
-        self.el_tiempo_check = ctk.CTkCheckBox(
-            sources_box,
-            text="El Tiempo (Nacional)",
-            variable=self.el_tiempo_var,
-            font=("Century Gothic", 12, "bold"),
-            fg_color=self.C_BLUE,
-            hover_color="#2563EB",
-            text_color=self.C_PAPER,
-            command=self.on_config_change
-        )
-        self.el_tiempo_check.pack(side="left", padx=(0, 16))
-
-        self.portafolio_check = ctk.CTkCheckBox(
-            sources_box,
-            text="Portafolio (Economía)",
-            variable=self.portafolio_var,
-            font=("Century Gothic", 12, "bold"),
-            fg_color=self.C_AMBER,
-            hover_color="#D97706",
-            text_color=self.C_PAPER,
-            command=self.on_config_change
-        )
-        self.portafolio_check.pack(side="left")
-
-        # AMP Switch y Botón de Inicio
-        actions_row = ctk.CTkFrame(self.cfg_panel, fg_color="transparent")
-        actions_row.pack(fill="x", padx=16, pady=(4, 12))
-
-        self.amp_var = ctk.BooleanVar(value=True)
-        self.amp_switch = ctk.CTkSwitch(
-            actions_row,
-            text="Incluir URL AMP",
-            variable=self.amp_var,
-            font=("Century Gothic", 11),
-            text_color=self.C_MUTED,
-            progress_color=self.C_BLUE
-        )
-        self.amp_switch.pack(side="left")
-
-        self.btn_run = ctk.CTkButton(
-            actions_row,
-            text="▶ INICIAR BÚSQUEDA",
-            font=("Century Gothic", 12, "bold"),
-            fg_color=self.C_EMERALD,
-            hover_color=self.C_SPRING,
-            text_color="#04120C",
-            height=34,
-            corner_radius=6,
-            command=self.start_thread
-        )
-        self.btn_run.pack(side="right")
-
-        # ── PANEL DERECHO: ESTADO Y ACCESO A ARCHIVOS ──
-        self.files_panel = ctk.CTkFrame(
-            self.deck_frame,
-            fg_color=self.C_BG1,
-            corner_radius=10,
-            border_width=1,
-            border_color=self.C_BORDER
-        )
-        self.files_panel.grid(row=0, column=1, padx=(8, 0), pady=6, sticky="nsew")
-
-        status_tag = ctk.CTkLabel(
-            self.files_panel,
-            text="02 · ESTADO Y ARCHIVOS",
-            font=("Consolas", 10, "bold"),
-            text_color=self.C_SPRING
-        )
-        status_tag.pack(anchor="w", padx=16, pady=(12, 4))
-
-        # Status text y porcentaje
-        stat_row = ctk.CTkFrame(self.files_panel, fg_color="transparent")
-        stat_row.pack(fill="x", padx=16, pady=(2, 4))
-
-        self.status_label = ctk.CTkLabel(
-            stat_row,
-            text="En espera de instrucciones...",
-            font=("Century Gothic", 11),
-            text_color=self.C_MUTED,
-            anchor="w"
-        )
-        self.status_label.pack(side="left", fill="x", expand=True)
-
-        self.pct_label = ctk.CTkLabel(
-            stat_row,
-            text="0%",
-            font=("Consolas", 14, "bold"),
-            text_color=self.C_PAPER
-        )
-        self.pct_label.pack(side="right")
-
-        self.progress_bar = ctk.CTkProgressBar(
-            self.files_panel,
-            mode="determinate",
-            progress_color=self.C_SPRING,
-            fg_color=self.C_DARK_INK,
-            height=8,
-            corner_radius=4
-        )
-        self.progress_bar.pack(fill="x", padx=16, pady=(0, 10))
-        self.progress_bar.set(0)
-
-        # Botones de acceso rápido a Excel
-        files_btn_box = ctk.CTkFrame(self.files_panel, fg_color="transparent")
-        files_btn_box.pack(fill="x", padx=16, pady=(0, 10))
-
-        self.btn_open_et = ctk.CTkButton(
-            files_btn_box,
-            text="📊 El Tiempo.xlsx",
-            font=("Consolas", 10, "bold"),
-            fg_color="#1E293B",
-            hover_color="#334155",
-            text_color=self.C_BLUE,
-            height=28,
-            corner_radius=5,
-            command=lambda: self.open_excel_file("El Tiempo.xlsx")
-        )
-        self.btn_open_et.pack(side="left", padx=(0, 6), expand=True, fill="x")
-
-        self.btn_open_pf = ctk.CTkButton(
-            files_btn_box,
-            text="📊 Portafolio.xlsx",
-            font=("Consolas", 10, "bold"),
-            fg_color="#1E293B",
-            hover_color="#334155",
-            text_color=self.C_AMBER,
-            height=28,
-            corner_radius=5,
-            command=lambda: self.open_excel_file("Portafolio.xlsx")
-        )
-        self.btn_open_pf.pack(side="left", padx=(0, 6), expand=True, fill="x")
-
-        self.btn_open_temas = ctk.CTkButton(
-            files_btn_box,
-            text="⭐ TEMAS DÍA.xlsx",
-            font=("Consolas", 10, "bold"),
-            fg_color="#1E293B",
-            hover_color="#334155",
-            text_color=self.C_SPRING,
-            height=28,
-            corner_radius=5,
-            command=lambda: self.open_excel_file("TEMAS DEL DÍA.xlsx")
-        )
-        self.btn_open_temas.pack(side="left", expand=True, fill="x")
-
-        # ── 3. TERMINAL EDITORIAL / CONSOLA EN VIVO ──
-        self.term_frame = ctk.CTkFrame(
-            self,
-            fg_color=self.C_BG1,
-            corner_radius=10,
-            border_width=1,
-            border_color=self.C_BORDER
-        )
-        self.term_frame.grid(row=2, column=0, padx=18, pady=(8, 16), sticky="nsew")
-        self.term_frame.grid_columnconfigure(0, weight=1)
-        self.term_frame.grid_rowconfigure(1, weight=1)
-
-        # Header de la consola
-        term_header = ctk.CTkFrame(self.term_frame, fg_color=self.C_DARK_INK, corner_radius=6, height=32)
-        term_header.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="ew")
-
-        dots_label = ctk.CTkLabel(
-            term_header,
-            text="🔴 🟡 🟢",
-            font=("Segoe UI Emoji", 10)
-        )
-        dots_label.pack(side="left", padx=10)
-
-        term_title = ctk.CTkLabel(
-            term_header,
-            text="MESA DE REDACCIÓN · CONSOLA EN VIVO",
-            font=("Consolas", 10, "bold"),
-            text_color=self.C_FAINT
-        )
-        term_title.pack(side="left", padx=6)
-
-        self.btn_clear_log = ctk.CTkButton(
-            term_header,
-            text="Limpiar",
-            font=("Consolas", 9),
-            fg_color="transparent",
-            hover_color="#1E293B",
-            text_color=self.C_MUTED,
-            width=50,
-            height=20,
-            command=self.clear_logs
-        )
-        self.btn_clear_log.pack(side="right", padx=10)
-
-        # Cuerpo del Log
-        self.log_box = ctk.CTkTextbox(
-            self.term_frame,
-            font=("Consolas", 11),
-            fg_color=self.C_DARK_INK,
-            text_color=self.C_SPRING,
-            corner_radius=6
-        )
-        self.log_box.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
-        self.log_box.configure(state="disabled")
-
+        self.running = False
+        self.started_at = None
+        self.last_result = None
+        self.temas_medio = None
+        self.wrap_labels = []
         self.original_stdout = sys.stdout
+
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        self._build_sidebar()
+        self._build_main()
+        self._build_statusbar()
+
         self.refresh_analysis_status()
         self.check_generated_files()
+        self.on_config_change()
+        self._show_empty_states()
 
+        self.bind("<Control-Return>", lambda e: self.start_thread())
+        self.bind("<F5>", lambda e: self.start_thread())
+        self.bind("<Control-l>", lambda e: self.clear_logs())
+
+    # ───────────────────────── helpers de construcción ─────────────────────────
+    def _asset_path(self, name):
+        base = sys._MEIPASS if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))  # type: ignore[attr-defined]
+        return os.path.join(base, name)
+
+    def _set_window_icon(self):
+        try:
+            from PIL import ImageTk
+            path = self._asset_path("logo_flowcats.png")
+            if os.path.exists(path):
+                self._icon_img = ImageTk.PhotoImage(Image.open(path).resize((64, 64)))
+                self.after(250, lambda: self.iconphoto(False, self._icon_img))
+        except Exception:
+            pass
+
+    def _section(self, parent, text):
+        ctk.CTkLabel(parent, text=text, font=(self.F_MONO, 10, "bold"),
+                     text_color=self.C_FAINT).pack(anchor="w", padx=18, pady=(12, 4))
+
+    def _option_card(self, parent, var, title, desc, color, hover, cell=None):
+        card = ctk.CTkFrame(parent, fg_color=self.C_PANEL, corner_radius=8,
+                            border_width=1, border_color=self.C_BORDER)
+        if cell is None:
+            card.pack(fill="x", padx=14, pady=3)
+        else:
+            card.grid(row=0, column=cell, sticky="ew", padx=(0, 3) if cell == 0 else (3, 0))
+        chk = ctk.CTkCheckBox(card, text=title, variable=var, font=(self.F_BODY, 13, "bold"),
+                              fg_color=color, hover_color=hover, text_color=self.C_PAPER,
+                              border_color=self.C_FAINT, checkbox_width=20, checkbox_height=20,
+                              corner_radius=5, command=self.on_config_change)
+        chk.pack(anchor="w", padx=12, pady=(9, 0 if desc else 9))
+        if desc:
+            ctk.CTkLabel(card, text=desc, font=(self.F_BODY, 11), text_color=self.C_MUTED,
+                         justify="left", anchor="w", wraplength=250).pack(anchor="w", padx=(42, 10), pady=(0, 8))
+        card.bind("<Button-1>", lambda e, c=chk: c.toggle())
+        return chk
+
+    # ───────────────────────── panel izquierdo ─────────────────────────
+    def _build_sidebar(self):
+        side = ctk.CTkScrollableFrame(self, width=318, fg_color=self.C_BG1, corner_radius=0,
+                                      scrollbar_button_color=self.C_BG1,
+                                      scrollbar_button_hover_color=self.C_BORDER)
+        side.grid(row=0, column=0, sticky="nsw")
+        self.sidebar = side
+
+        # Marca
+        brand = ctk.CTkFrame(side, fg_color="transparent")
+        brand.pack(fill="x", padx=14, pady=(14, 2))
+        logo = None
+        try:
+            path = self._asset_path("logo_flowcats.png")
+            if os.path.exists(path):
+                img = Image.open(path)
+                logo = ctk.CTkImage(light_image=img, dark_image=img, size=(46, 46))
+        except Exception:
+            logo = None
+        if logo:
+            ctk.CTkLabel(brand, image=logo, text="").pack(side="left", padx=(0, 10))
+        else:
+            ctk.CTkLabel(brand, text="🐈‍⬛", font=("Segoe UI Emoji", 32)).pack(side="left", padx=(0, 10))
+        names = ctk.CTkFrame(brand, fg_color="transparent")
+        names.pack(side="left", fill="x")
+        row = ctk.CTkFrame(names, fg_color="transparent")
+        row.pack(anchor="w")
+        ctk.CTkLabel(row, text="FLOWCATS", font=(self.F_HEAD, 22, "bold"),
+                     text_color=self.C_PAPER).pack(side="left")
+        ctk.CTkLabel(row, text=self.APP_VERSION, font=(self.F_MONO, 10, "bold"), text_color=self.C_SPRING,
+                     fg_color="#064E3B", corner_radius=4, padx=6).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(names, text="Sala de redacción automatizada", font=(self.F_BODY, 11),
+                     text_color=self.C_FAINT).pack(anchor="w")
+
+        self.ai_badge = ctk.CTkLabel(side, text="", font=(self.F_MONO, 11, "bold"),
+                                     corner_radius=6, padx=10, pady=5, anchor="w")
+        self.ai_badge.pack(fill="x", padx=14, pady=(8, 0))
+
+        # Proceso
+        self._section(side, "01 · QUÉ GENERAR")
+        self.flowcards_var = ctk.BooleanVar(value=True)
+        self.temas_var = ctk.BooleanVar(value=True)
+        self.flowcards_check = self._option_card(
+            side, self.flowcards_var, "Flowcards SEO",
+            "La nota más reciente por sección, con título de máx. 5 palabras.",
+            self.C_EMERALD, "#059669")
+        self.temas_check = self._option_card(
+            side, self.temas_var, "Temas del Día",
+            f"Top {TEMAS_TOTAL} por medio: compara todas las notas del día y explica cada puesto.",
+            self.C_AMBER, "#D97706")
+
+        # Medios
+        self._section(side, "02 · MEDIOS")
+        self.el_tiempo_var = ctk.BooleanVar(value=True)
+        self.portafolio_var = ctk.BooleanVar(value=True)
+        media_row = ctk.CTkFrame(side, fg_color="transparent")
+        media_row.pack(fill="x", padx=14, pady=3)
+        media_row.grid_columnconfigure((0, 1), weight=1, uniform="m")
+        self.el_tiempo_check = self._option_card(
+            media_row, self.el_tiempo_var, "El Tiempo", None, self.C_BLUE, "#2563EB", cell=0)
+        self.portafolio_check = self._option_card(
+            media_row, self.portafolio_var, "Portafolio", None, self.C_AMBER, "#D97706", cell=1)
+
+        # Ejecución
+        self.btn_run = ctk.CTkButton(side, text="▶  INICIAR BÚSQUEDA", font=(self.F_HEAD, 14, "bold"),
+                                     fg_color=self.C_EMERALD, hover_color="#34D399", text_color="#04120C",
+                                     text_color_disabled="#94A3B8", height=44, corner_radius=8,
+                                     command=self.start_thread)
+        self.btn_run.pack(fill="x", padx=14, pady=(10, 2))
+        ctk.CTkLabel(side, text="Atajo: F5 o Ctrl+Enter", font=(self.F_BODY, 10),
+                     text_color=self.C_FAINT).pack(anchor="center")
+
+        prog = ctk.CTkFrame(side, fg_color=self.C_PANEL, corner_radius=8, border_width=1,
+                            border_color=self.C_BORDER)
+        prog.pack(fill="x", padx=14, pady=(10, 4))
+        top = ctk.CTkFrame(prog, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(10, 2))
+        self.status_label = ctk.CTkLabel(top, text="En espera", font=(self.F_BODY, 12, "bold"),
+                                         text_color=self.C_PAPER, anchor="w")
+        self.status_label.pack(side="left")
+        self.pct_label = ctk.CTkLabel(top, text="0%", font=(self.F_MONO, 15, "bold"), text_color=self.C_PAPER)
+        self.pct_label.pack(side="right")
+        self.stage_label = ctk.CTkLabel(prog, text="Elige qué generar y pulsa Iniciar.", font=(self.F_BODY, 11),
+                                        text_color=self.C_MUTED, anchor="w", justify="left", wraplength=262)
+        self.stage_label.pack(fill="x", padx=12)
+        self.progress_bar = ctk.CTkProgressBar(prog, mode="determinate", progress_color=self.C_SPRING,
+                                               fg_color=self.C_DARK_INK, height=8, corner_radius=4)
+        self.progress_bar.pack(fill="x", padx=12, pady=(8, 4))
+        self.progress_bar.set(0)
+        self.elapsed_label = ctk.CTkLabel(prog, text="", font=(self.F_MONO, 10), text_color=self.C_FAINT,
+                                          anchor="e")
+        self.elapsed_label.pack(fill="x", padx=12, pady=(0, 8))
+
+        ctk.CTkFrame(side, fg_color="transparent", height=10).pack()
+
+    # ───────────────────────── panel derecho ─────────────────────────
+    def _build_main(self):
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nsew", padx=(14, 16), pady=(10, 4))
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(0, weight=1)
+
+        self.tabs = ctk.CTkTabview(main, fg_color=self.C_BG1, corner_radius=10, border_width=1,
+                                   border_color=self.C_BORDER, segmented_button_fg_color=self.C_DARK_INK,
+                                   segmented_button_selected_color="#064E3B",
+                                   segmented_button_selected_hover_color="#065F46",
+                                   segmented_button_unselected_color=self.C_DARK_INK,
+                                   segmented_button_unselected_hover_color="#1E293B",
+                                   text_color=self.C_PAPER, anchor="w")
+        self.tabs.grid(row=0, column=0, sticky="nsew")
+        self._build_files_strip(main)
+        self.tab_temas = self.tabs.add("⭐ Temas del Día")
+        self.tab_fc = self.tabs.add("📰 Flowcards")
+        self.tab_log = self.tabs.add("⌨ Consola")
+        self.tabs._segmented_button.configure(font=(self.F_BODY, 12, "bold"))  # noqa: SLF001
+
+        # Temas del Día
+        self.tab_temas.grid_columnconfigure(0, weight=1)
+        self.tab_temas.grid_rowconfigure(2, weight=1)
+        bar = ctk.CTkFrame(self.tab_temas, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 6))
+        self.temas_title = ctk.CTkLabel(bar, text="Temas del Día", font=(self.F_HEAD, 18, "bold"),
+                                        text_color=self.C_PAPER)
+        self.temas_title.pack(side="left")
+        self.temas_switch = ctk.CTkSegmentedButton(bar, values=["El Tiempo", "Portafolio"],
+                                                   command=self._render_temas, font=(self.F_BODY, 12, "bold"),
+                                                   selected_color="#064E3B", selected_hover_color="#065F46",
+                                                   unselected_color=self.C_PANEL,
+                                                   unselected_hover_color="#1E293B")
+        self.temas_switch.pack(side="right")
+        self.criterio_box = ctk.CTkLabel(self.tab_temas, text="", font=(self.F_BODY, 12), text_color=self.C_MUTED,
+                                         fg_color=self.C_PANEL, corner_radius=8, justify="left", anchor="w",
+                                         wraplength=760, padx=14, pady=10)
+        self.criterio_box.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
+        self.temas_list = ctk.CTkScrollableFrame(self.tab_temas, fg_color="transparent",
+                                                 scrollbar_button_color=self.C_BORDER)
+        self.temas_list.grid(row=2, column=0, sticky="nsew")
+        self.temas_list.grid_columnconfigure(0, weight=1)
+
+        # Flowcards
+        self.tab_fc.grid_columnconfigure(0, weight=1)
+        self.tab_fc.grid_rowconfigure(1, weight=1)
+        fbar = ctk.CTkFrame(self.tab_fc, fg_color="transparent")
+        fbar.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 6))
+        ctk.CTkLabel(fbar, text="Flowcards por sección", font=(self.F_HEAD, 18, "bold"),
+                     text_color=self.C_PAPER).pack(side="left")
+        self.fc_count = ctk.CTkLabel(fbar, text="", font=(self.F_MONO, 11), text_color=self.C_FAINT)
+        self.fc_count.pack(side="right")
+        self.fc_list = ctk.CTkScrollableFrame(self.tab_fc, fg_color="transparent",
+                                              scrollbar_button_color=self.C_BORDER)
+        self.fc_list.grid(row=1, column=0, sticky="nsew")
+        self.fc_list.grid_columnconfigure(0, weight=1)
+
+        # Consola
+        self.tab_log.grid_columnconfigure(0, weight=1)
+        self.tab_log.grid_rowconfigure(1, weight=1)
+        lbar = ctk.CTkFrame(self.tab_log, fg_color="transparent")
+        lbar.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 6))
+        ctk.CTkLabel(lbar, text="Registro del proceso", font=(self.F_HEAD, 18, "bold"),
+                     text_color=self.C_PAPER).pack(side="left")
+        ctk.CTkButton(lbar, text="Limpiar", width=70, height=26, font=(self.F_BODY, 11),
+                      fg_color="transparent", border_width=1, border_color=self.C_BORDER,
+                      hover_color="#1E293B", text_color=self.C_MUTED, command=self.clear_logs).pack(side="right")
+        ctk.CTkButton(lbar, text="Copiar", width=70, height=26, font=(self.F_BODY, 11),
+                      fg_color="transparent", border_width=1, border_color=self.C_BORDER,
+                      hover_color="#1E293B", text_color=self.C_MUTED, command=self.copy_logs).pack(side="right", padx=6)
+        self.log_box = ctk.CTkTextbox(self.tab_log, font=(self.F_MONO, 11), fg_color=self.C_DARK_INK,
+                                      text_color="#CBD5E1", corner_radius=8, wrap="word")
+        self.log_box.grid(row=1, column=0, sticky="nsew")
+        for tag, color in (("err", self.C_RED), ("ok", self.C_SPRING), ("head", self.C_AMBER),
+                           ("info", "#93C5FD"), ("dim", self.C_FAINT)):
+            self.log_box.tag_config(tag, foreground=color)
+        self.log_box.configure(state="disabled")
+
+        main.bind("<Configure>", self._on_resize)
+
+    def _build_files_strip(self, parent):
+        strip = ctk.CTkFrame(parent, fg_color=self.C_BG1, corner_radius=10, border_width=1,
+                             border_color=self.C_BORDER)
+        strip.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        strip.grid_columnconfigure((0, 1, 2), weight=1, uniform="f")
+        self.file_rows = {}
+        for col, (fname, desc, color) in enumerate(self.OUTPUT_FILES):
+            cell = ctk.CTkFrame(strip, fg_color=self.C_PANEL, corner_radius=8)
+            cell.grid(row=0, column=col, sticky="ew", padx=(8, 0), pady=8)
+            info = ctk.CTkFrame(cell, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=5)
+            ctk.CTkLabel(info, text=fname, font=(self.F_BODY, 12, "bold"), text_color=color,
+                         anchor="w").pack(anchor="w")
+            meta = ctk.CTkLabel(info, text=desc, font=(self.F_BODY, 10), text_color=self.C_FAINT, anchor="w")
+            meta.pack(anchor="w")
+            btn = ctk.CTkButton(cell, text="Abrir", width=58, height=28, corner_radius=6,
+                                font=(self.F_BODY, 11, "bold"), fg_color="#1E293B", hover_color="#334155",
+                                text_color=self.C_PAPER, text_color_disabled=self.C_FAINT,
+                                command=lambda f=fname: self.open_excel_file(f))
+            btn.pack(side="right", padx=8)
+            self.file_rows[fname] = (meta, btn, desc)
+        self.btn_folder = ctk.CTkButton(strip, text="📂 Carpeta", width=96, height=44, corner_radius=8,
+                                        font=(self.F_BODY, 12, "bold"), fg_color="transparent", border_width=1,
+                                        border_color=self.C_BORDER, hover_color="#1E293B",
+                                        text_color=self.C_MUTED, command=self.open_output_folder)
+        self.btn_folder.grid(row=0, column=3, padx=8, pady=8)
+
+    def _build_statusbar(self):
+        bar = ctk.CTkFrame(self, fg_color=self.C_DARK_INK, corner_radius=0, height=26)
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        _, save_dir = resolve_dirs()
+        self.footer_path = ctk.CTkLabel(bar, text=f"Salida: {save_dir}", font=(self.F_MONO, 10),
+                                        text_color=self.C_FAINT, anchor="w")
+        self.footer_path.pack(side="left", padx=12)
+        self.footer_info = ctk.CTkLabel(bar, text="", font=(self.F_MONO, 10), text_color=self.C_FAINT)
+        self.footer_info.pack(side="right", padx=12)
+
+    def _on_resize(self, event):
+        width = max(420, event.width - 120)
+        self.criterio_box.configure(wraplength=width + 40)
+        for lbl in list(self.wrap_labels):
+            try:
+                lbl.configure(wraplength=width)
+            except Exception:
+                self.wrap_labels.remove(lbl)
+
+    # ───────────────────────── resultados ─────────────────────────
+    def _clear(self, frame):
+        for child in frame.winfo_children():
+            child.destroy()
+        self.wrap_labels = [w for w in self.wrap_labels if w.winfo_exists()]
+
+    def _empty(self, frame, title, text):
+        box = ctk.CTkFrame(frame, fg_color="transparent")
+        box.grid(row=0, column=0, sticky="ew", pady=60)
+        ctk.CTkLabel(box, text=title, font=(self.F_HEAD, 16, "bold"), text_color=self.C_MUTED).pack()
+        ctk.CTkLabel(box, text=text, font=(self.F_BODY, 12), text_color=self.C_FAINT, justify="center",
+                     wraplength=520).pack(pady=(6, 0))
+
+    def _show_empty_states(self):
+        self._clear(self.temas_list)
+        self._clear(self.fc_list)
+        self.criterio_box.grid_remove()
+        self.temas_switch.configure(state="disabled")
+        self._empty(self.temas_list, "Aún no hay ranking en esta sesión",
+                    f"Al terminar verás aquí los {TEMAS_TOTAL} Temas del Día de cada medio, del más importante "
+                    "al menos importante, con el motivo de cada puesto.\nEl último Excel generado se abre desde "
+                    "«Archivos generados».")
+        self._empty(self.fc_list, "Aún no hay Flowcards en esta sesión",
+                    "Al terminar verás aquí la nota elegida para cada sección.")
+
+    def _link(self, parent, url):
+        if not url:
+            return
+        ctk.CTkButton(parent, text="Abrir nota ↗", width=90, height=24, corner_radius=5,
+                      font=(self.F_BODY, 11), fg_color="transparent", border_width=1,
+                      border_color=self.C_BORDER, hover_color="#1E293B", text_color="#93C5FD",
+                      command=lambda u=url: webbrowser.open(u)).pack(side="right")
+
+    def _render_temas(self, medio=None):
+        result = self.last_result or {}
+        rankings = result.get("temas") or {}
+        medio = medio or self.temas_medio
+        if medio not in rankings:
+            medio = next(iter(rankings), None)
+        self.temas_medio = medio
+        self._clear(self.temas_list)
+        if not medio:
+            self.criterio_box.grid_remove()
+            self._empty(self.temas_list, "Sin Temas del Día en esta corrida",
+                        "Activa «Temas del Día» en el panel izquierdo para generar el ranking.")
+            return
+        self.temas_switch.configure(state="normal", values=list(rankings.keys()))
+        self.temas_switch.set(medio)
+        ranking = rankings[medio]
+        items = ranking.get("items") or []
+        fuente = ranking.get("fuente") or ""
+        self.temas_title.configure(text=f"Temas del Día · {medio}")
+        crit = ranking.get("criterio") or ""
+        meta = f"{len(items)} puestos · {ranking.get('de_hoy', '?')} notas de hoy comparadas"
+        if fuente:
+            meta += f" · {fuente}"
+        self.criterio_box.configure(text=(f"Criterio del día: {crit}\n" if crit else "") + meta)
+        self.criterio_box.grid()
+
+        if not items:
+            self._empty(self.temas_list, "No hubo notas aptas", "Revisa la pestaña Consola para ver el detalle.")
+            return
+        width = max(420, self.temas_list.winfo_width() - 120)
+        for i, art in enumerate(items):
+            pos = art.get("ranking", i + 1)
+            accent = self.C_SPRING if pos <= 3 else self.C_MUTED
+            card = ctk.CTkFrame(self.temas_list, fg_color=self.C_CARD, corner_radius=10,
+                                border_width=1, border_color="#065F46" if pos <= 3 else self.C_BORDER)
+            card.grid(row=i, column=0, sticky="ew", padx=(2, 8), pady=4)
+            card.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(card, text=f"{pos:02d}", font=(self.F_HEAD, 28, "bold"), text_color=accent,
+                         width=60).grid(row=0, column=0, rowspan=3, sticky="n", padx=(10, 4), pady=10)
+            head = ctk.CTkFrame(card, fg_color="transparent")
+            head.grid(row=0, column=1, sticky="ew", padx=(4, 12), pady=(10, 0))
+            titular = art.get("titulo_temas_25") or ""
+            ctk.CTkLabel(head, text=titular, font=(self.F_HEAD, 16, "bold"), text_color=self.C_PAPER,
+                         anchor="w").pack(side="left")
+            ctk.CTkLabel(head, text=f"{len(titular)}c", font=(self.F_MONO, 10), text_color=self.C_FAINT,
+                         fg_color=self.C_DARK_INK, corner_radius=4, padx=5).pack(side="left", padx=8)
+            self._link(head, art.get("url_original"))
+            secs = ", ".join(art.get("secciones") or [art.get("categoria", "")])
+            sub = ctk.CTkLabel(card, text=f"{art.get('titulo_raw', '')}\n{secs} · {art.get('hora', '')}",
+                               font=(self.F_BODY, 11), text_color=self.C_FAINT, anchor="w", justify="left",
+                               wraplength=width)
+            sub.grid(row=1, column=1, sticky="ew", padx=(4, 12), pady=(2, 0))
+            why = ctk.CTkLabel(card, text=art.get("motivo_ranking") or "—", font=(self.F_BODY, 12),
+                               text_color="#CBD5E1", anchor="w", justify="left", wraplength=width)
+            why.grid(row=2, column=1, sticky="ew", padx=(4, 12), pady=(6, 10))
+            self.wrap_labels += [sub, why]
+        self.temas_list._parent_canvas.yview_moveto(0)  # noqa: SLF001
+
+    def _render_flowcards(self):
+        result = self.last_result or {}
+        self._clear(self.fc_list)
+        fcs = result.get("flowcards") or {}
+        total = sum(len(v) for v in fcs.values())
+        self.fc_count.configure(text=f"{total} notas" if total else "")
+        if not total:
+            self._empty(self.fc_list, "Sin Flowcards en esta corrida",
+                        "Activa «Flowcards SEO» en el panel izquierdo para generarlas.")
+            return
+        row = 0
+        width = max(420, self.fc_list.winfo_width() - 80)
+        for medio, arts in fcs.items():
+            if not arts:
+                continue
+            ctk.CTkLabel(self.fc_list, text=f"{medio.upper()} · {len(arts)}", font=(self.F_MONO, 11, "bold"),
+                         text_color=self.C_BLUE if medio == "El Tiempo" else self.C_AMBER,
+                         anchor="w").grid(row=row, column=0, sticky="w", padx=4, pady=(10, 4))
+            row += 1
+            for art in arts:
+                card = ctk.CTkFrame(self.fc_list, fg_color=self.C_CARD, corner_radius=8,
+                                    border_width=1, border_color=self.C_BORDER)
+                card.grid(row=row, column=0, sticky="ew", padx=(2, 8), pady=3)
+                card.grid_columnconfigure(1, weight=1)
+                ctk.CTkLabel(card, text=art.get("categoria", ""), font=(self.F_MONO, 10, "bold"),
+                             text_color=self.C_SPRING, fg_color="#064E3B", corner_radius=4, padx=6,
+                             width=110).grid(row=0, column=0, rowspan=2, sticky="nw", padx=10, pady=10)
+                head = ctk.CTkFrame(card, fg_color="transparent")
+                head.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(8, 0))
+                ctk.CTkLabel(head, text=art.get("titulo_3", ""), font=(self.F_HEAD, 14, "bold"),
+                             text_color=self.C_PAPER, anchor="w").pack(side="left")
+                self._link(head, art.get("url_original"))
+                sub = ctk.CTkLabel(card, text=f"{art.get('titulo_raw', '')} · {art.get('hora', '')}",
+                                   font=(self.F_BODY, 11), text_color=self.C_FAINT, anchor="w",
+                                   justify="left", wraplength=width)
+                sub.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=(0, 8))
+                self.wrap_labels.append(sub)
+                row += 1
+
+    # ───────────────────────── estado ─────────────────────────
     def refresh_analysis_status(self):
         if get_groq_api_key():
-            self.ai_badge.configure(
-                text=f"⚡ Groq AI ({GROQ_MODEL.split('/')[-1]}) Activo",
-                fg_color="#064E3B",
-                text_color="#6EE7B7"
-            )
-            return "Groq AI"
+            self.ai_badge.configure(text=f"⚡ IA Groq · {GROQ_MODEL.split('/')[-1]}",
+                                    fg_color="#064E3B", text_color="#6EE7B7")
+            mode = "Groq AI"
         else:
-            self.ai_badge.configure(
-                text="⚙ Modo Heurístico",
-                fg_color="#78350F",
-                text_color=self.C_AMBER
-            )
-            return "Heurístico"
+            self.ai_badge.configure(text="⚙ Modo heurístico (sin GROQ_API_KEY)",
+                                    fg_color="#78350F", text_color=self.C_AMBER)
+            mode = "Heurístico"
+        if hasattr(self, "footer_info"):
+            self.footer_info.configure(text=f"Análisis: {mode}")
+        return mode
 
     def on_config_change(self):
+        if self.running:
+            return
         has_sources = self.el_tiempo_var.get() or self.portafolio_var.get()
         has_modes = self.flowcards_var.get() or self.temas_var.get()
-
         if has_sources and has_modes:
             self.btn_run.configure(state="normal", fg_color=self.C_EMERALD)
-            self.status_label.configure(text="Listo para ejecutar", text_color=self.C_MUTED)
+            self.status_label.configure(text="Listo", text_color=self.C_PAPER)
+            self.stage_label.configure(text=self._plan_text(), text_color=self.C_MUTED)
         else:
             self.btn_run.configure(state="disabled", fg_color="#334155")
-            if not has_sources:
-                self.status_label.configure(text="Seleccione al menos un medio", text_color=self.C_AMBER)
-            elif not has_modes:
-                self.status_label.configure(text="Seleccione al menos un tipo de proceso", text_color=self.C_AMBER)
+            self.status_label.configure(text="Falta elegir", text_color=self.C_AMBER)
+            msg = "Selecciona al menos un medio." if not has_sources else "Selecciona al menos un tipo de proceso."
+            self.stage_label.configure(text=msg, text_color=self.C_AMBER)
+
+    def _plan_text(self):
+        what = [n for n, v in (("Flowcards", self.flowcards_var), ("Temas del Día", self.temas_var)) if v.get()]
+        return f"Se generará: {' + '.join(what)} para {' y '.join(self.get_selected_sources())}."
 
     def get_selected_sources(self):
         sources = []
@@ -2365,86 +2436,145 @@ class FlowcatsApp(_BaseAppClass):
         return sources
 
     def get_process_type(self):
-        fc = self.flowcards_var.get()
-        td = self.temas_var.get()
+        fc, td = self.flowcards_var.get(), self.temas_var.get()
         if fc and td:
             return "both"
-        elif td:
-            return "temas_del_dia"
-        return "flowcards"
+        return "temas_del_dia" if td else "flowcards"
 
     def clear_logs(self):
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
+    def copy_logs(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.log_box.get("1.0", "end"))
+        self.footer_info.configure(text="Registro copiado al portapapeles")
+
     def open_excel_file(self, filename: str):
         _, save_dir = resolve_dirs()
         path = os.path.join(save_dir, filename)
+        if not os.path.exists(path) and filename == "TEMAS DEL DÍA.xlsx":
+            path = os.path.join(save_dir, "TEMAS DEL DIA.xlsx")
         if os.path.exists(path):
             try:
                 os.startfile(path)
             except Exception as e:
-                print(f"[!] No se pudo abrir {filename}: {e}")
+                self.footer_info.configure(text=f"No se pudo abrir {filename}: {e}")
         else:
-            print(f"[!] El archivo '{filename}' aún no ha sido generado en dist.")
+            self.footer_info.configure(text=f"«{filename}» aún no se ha generado")
+
+    def open_output_folder(self):
+        _, save_dir = resolve_dirs()
+        try:
+            os.startfile(save_dir)
+        except Exception as e:
+            self.footer_info.configure(text=f"No se pudo abrir la carpeta: {e}")
 
     def check_generated_files(self):
         _, save_dir = resolve_dirs()
+        for fname, (meta, btn, desc) in self.file_rows.items():
+            path = os.path.join(save_dir, fname)
+            if not os.path.exists(path) and fname == "TEMAS DEL DÍA.xlsx":
+                path = os.path.join(save_dir, "TEMAS DEL DIA.xlsx")
+            if os.path.exists(path):
+                stamp = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d/%m %I:%M %p").lower()
+                meta.configure(text=f"Actualizado {stamp}", text_color=self.C_MUTED)
+                btn.configure(state="normal", fg_color="#1E3A5F")
+            else:
+                meta.configure(text=f"{desc} · sin generar", text_color=self.C_FAINT)
+                btn.configure(state="disabled", fg_color="#1E293B")
 
-        def exists_file(name):
-            return os.path.exists(os.path.join(save_dir, name))
-
-        if exists_file("El Tiempo.xlsx"):
-            self.btn_open_et.configure(fg_color="#1E3A5F", text_color="#60A5FA")
-        if exists_file("Portafolio.xlsx"):
-            self.btn_open_pf.configure(fg_color="#5F3A1E", text_color=self.C_AMBER)
-        if exists_file("TEMAS DEL DÍA.xlsx") or exists_file("TEMAS DEL DIA.xlsx"):
-            self.btn_open_temas.configure(fg_color="#064E3B", text_color=self.C_SPRING)
+    def set_stage(self, text):
+        if self.running:
+            self.stage_label.configure(text=text, text_color=self.C_MUTED)
 
     def update_progress(self, pct):
-        self.progress_bar.set(pct / 100.0)
+        self.progress_bar.set(max(0, min(pct, 100)) / 100.0)
         self.pct_label.configure(text=f"{pct}%")
-        if pct == 100:
-            self.status_label.configure(text="✔ Proceso completado exitosamente", text_color=self.C_SPRING)
-            self.btn_run.configure(state="normal", text="▶ INICIAR BÚSQUEDA", fg_color=self.C_EMERALD)
-            self.check_generated_files()
+
+    def _tick(self):
+        if not self.running or self.started_at is None:
+            return
+        secs = int(time.time() - self.started_at)
+        self.elapsed_label.configure(text=f"Tiempo: {secs // 60:02d}:{secs % 60:02d}")
+        self.after(1000, self._tick)
+
+    def _set_controls(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for w in (self.flowcards_check, self.temas_check, self.el_tiempo_check, self.portafolio_check):
+            w.configure(state=state)
 
     def start_thread(self):
-        sources = self.get_selected_sources()
-        if not sources:
+        if self.running:
             return
-        
+        sources = self.get_selected_sources()
+        if not sources or not (self.flowcards_var.get() or self.temas_var.get()):
+            return
         process_type = self.get_process_type()
-        include_amp = self.amp_var.get()
         ai_mode = self.refresh_analysis_status()
 
-        self.btn_run.configure(state="disabled", text="⏳ PROCESANDO...", fg_color="#334155")
-        self.status_label.configure(text=f"Extrayendo noticias ({ai_mode})...", text_color=self.C_PAPER)
-        self.progress_bar.set(0.0)
-        self.pct_label.configure(text="0%")
+        self.running = True
+        self.started_at = time.time()
+        self._set_controls(False)
+        self.btn_run.configure(state="disabled", text="⏳  PROCESANDO…", fg_color="#334155")
+        self.status_label.configure(text="Trabajando", text_color=self.C_SPRING)
+        self.stage_label.configure(text=f"Conectando con los feeds ({ai_mode})…", text_color=self.C_MUTED)
+        self.update_progress(0)
         self.clear_logs()
+        self.tabs.set("⌨ Consola")
+        self._tick()
 
-        # Redireccionar salida estándar a la consola visual
-        sys.stdout = RealtimeLog(self.log_box, self.update_progress) # type: ignore
-
-        # Lanzar tarea en segundo plano
-        self.thread = threading.Thread(
-            target=self.run_process,
-            args=(sources, process_type, include_amp),
-            daemon=True
-        )
+        sys.stdout = RealtimeLog(self.log_box, self.update_progress, self.set_stage)  # type: ignore[assignment]
+        self.thread = threading.Thread(target=self.run_process, args=(sources, process_type),
+                                       daemon=True)
         self.thread.start()
 
-    def run_process(self, sources, process_type, include_amp):
+    def run_process(self, sources, process_type):
+        result, error = None, None
         try:
-            run_scraper_selected(sources, process_type=process_type, include_amp=include_amp)
+            result = run_scraper_selected(sources, process_type=process_type)
         except Exception as e:
+            error = e
             print(f"\n[ERROR] Ocurrió un fallo en la extracción: {e}")
-            self.status_label.configure(text="Error en la ejecución", text_color="#F87171")
-            self.btn_run.configure(state="normal", text="Reintentar", fg_color=self.C_EMERALD)
         finally:
             sys.stdout = self.original_stdout
+            self.after(0, self.on_finished, result, error, process_type)
+
+    def on_finished(self, result, error, process_type):
+        self.running = False
+        secs = int(time.time() - (self.started_at or time.time()))
+        self._set_controls(True)
+        self.btn_run.configure(state="normal", text="▶  INICIAR BÚSQUEDA", fg_color=self.C_EMERALD)
+        self.check_generated_files()
+        if error is not None or result is None:
+            self.status_label.configure(text="Error", text_color=self.C_RED)
+            self.stage_label.configure(text=f"La ejecución falló: {error}. Revisa la Consola.", text_color=self.C_RED)
+            self.btn_run.configure(text="↻  REINTENTAR")
+            return
+
+        self.update_progress(100)
+        temas = {m: r for m, r in (result.get("temas") or {}).items()}
+        flowcards = {}
+        for medio in ("El Tiempo", "Portafolio"):
+            if process_type in ("both", "flowcards") and result.get(medio):
+                flowcards[medio] = result[medio]
+        self.last_result = {"temas": temas, "flowcards": flowcards}
+
+        n_temas = sum(len(v["items"]) for v in temas.values())
+        n_fc = sum(len(v) for v in flowcards.values())
+        parts = []
+        if n_fc:
+            parts.append(f"{n_fc} Flowcards")
+        if n_temas:
+            parts.append(f"{n_temas} Temas del Día")
+        self.status_label.configure(text="✔ Completado", text_color=self.C_SPRING)
+        self.stage_label.configure(text=(", ".join(parts) or "Sin resultados") +
+                                   f" en {secs // 60} min {secs % 60} s.", text_color=self.C_MUTED)
+        self.footer_info.configure(text=f"Última corrida: {datetime.now().strftime('%I:%M %p').lower()}")
+        self._render_temas()
+        self._render_flowcards()
+        self.tabs.set("⭐ Temas del Día" if temas else "📰 Flowcards" if flowcards else "⌨ Consola")
 
     def on_closing(self):
         try:
@@ -2452,6 +2582,7 @@ class FlowcatsApp(_BaseAppClass):
         except Exception:
             pass
         self.destroy()
+
 
 if __name__ == "__main__":
     if HAS_GUI and ctk is not None:
@@ -2462,9 +2593,9 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"[!] Error al iniciar interfaz gráfica: {e}")
             print("[*] Ejecutando extracción en modo consola (CLI)...")
-            run_scraper_selected(["El Tiempo", "Portafolio"], include_amp=True)
+            run_scraper_selected(["El Tiempo", "Portafolio"])
     else:
         print("[!] Interfaz gráfica no disponible en este entorno (falta _tkinter / CustomTkinter).")
         print("[*] Ejecutando extracción en modo consola (CLI)...")
-        run_scraper_selected(["El Tiempo", "Portafolio"], include_amp=True)
+        run_scraper_selected(["El Tiempo", "Portafolio"])
 
