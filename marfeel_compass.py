@@ -24,7 +24,8 @@ import time
 
 COMPASS_URL = "https://hub.marfeel.com/compass/editorial"
 SESSION_NAME = "marfeel_session.json"
-SEE_MORE_CLICKS = 10          # ~20 notas por clic: unas 240 notas en total
+REALTIME_CLICKS = 5           # "See more" en Realtime (~20 notas por clic): lectores en este momento
+TODAY_CLICKS = 10             # "See more" en Today: acumulado del día de unas 300 notas
 LOGIN_TIMEOUT_S = 600
 
 
@@ -81,8 +82,29 @@ def _mediums_share(mediums: dict) -> dict:
     return {k: round(100 * v / total) for k, v in mediums.items() if isinstance(v, (int, float))}
 
 
-def fetch_compass_articles(see_more_clicks: int = SEE_MORE_CLICKS, log=print) -> list[dict]:
-    """Devuelve [{url, title, users, pageviews, publish_time, folder, mediums_pct}] ordenadas por lectores."""
+def _click_see_more(page, clicks: int) -> None:
+    for _ in range(clicks):
+        btn = page.get_by_text("See more", exact=True)
+        if not btn.count():
+            return
+        try:
+            btn.first.scroll_into_view_if_needed(timeout=5000)
+            btn.first.click(timeout=5000)
+        except Exception:
+            return
+        page.wait_for_timeout(1800)
+
+
+def _pv(a: dict) -> int:
+    return int(((a.get("metrics") or {}).get("hits::pageViews") or {}).get("value") or 0)
+
+
+def fetch_compass_articles(realtime_clicks: int = REALTIME_CLICKS, today_clicks: int = TODAY_CLICKS,
+                           log=print) -> list[dict]:
+    """Lee Compass en dos vistas: Realtime (lectores en este momento) y Today (acumulado del día).
+    Devuelve una lista de notas con: url, title, users_now, users_today, pageviews (de hoy),
+    engagement_s, rfv, publish_time, folder, authors, visibility, mediums (visitas de hoy por fuente)
+    y mediums_pct. Ordenada por páginas vistas de hoy."""
     session = find_session_file()
     if not session:
         raise CompassError("no hay sesión de Marfeel guardada (marfeel_session.json)")
@@ -92,18 +114,19 @@ def fetch_compass_articles(see_more_clicks: int = SEE_MORE_CLICKS, log=print) ->
     except ImportError as exc:
         raise CompassError("Playwright no está instalado") from exc
 
-    arts: dict[str, dict] = {}
+    views: dict[str, dict[str, dict]] = {"realtime": {}, "today": {}}
 
     def on_resp(resp):
         if "traffic/realtime" not in resp.url or resp.status != 200:
             return
         try:
             req = json.loads(resp.request.post_data or "{}")
-            if req.get("model") != "posts" or req.get("filters"):
+            preset = (req.get("dates") or {}).get("preset")
+            if req.get("model") != "posts" or req.get("filters") or preset not in views:
                 return
             for a in resp.json().get("main", []):
                 if a.get("url"):
-                    arts[a["url"]] = a
+                    views[preset][a["url"]] = a
         except Exception:
             pass
 
@@ -124,16 +147,19 @@ def fetch_compass_articles(see_more_clicks: int = SEE_MORE_CLICKS, log=print) ->
                 pass
             if "auth.marfeel.com" in page.url or "login" in page.url:
                 raise CompassError("la sesión de Marfeel venció; hay que iniciar sesión de nuevo")
-            for _ in range(see_more_clicks):
-                btn = page.get_by_text("See more", exact=True)
-                if not btn.count():
-                    break
+            _click_see_more(page, realtime_clicks)
+            # Cambiar el selector de fecha de "Realtime" a "Today" para el acumulado del día.
+            if today_clicks:
                 try:
-                    btn.first.scroll_into_view_if_needed(timeout=5000)
-                    btn.first.click(timeout=5000)
-                except Exception:
-                    break
-                page.wait_for_timeout(1800)
+                    page.mouse.wheel(0, -20000)
+                    page.get_by_text("Realtime", exact=True).first.click(timeout=8000)
+                    page.wait_for_timeout(800)
+                    page.get_by_text("Today", exact=True).first.click(timeout=8000)
+                    page.wait_for_timeout(4000)
+                    _click_see_more(page, today_clicks)
+                except Exception as exc:
+                    log(f"   [i] Marfeel: no se pudo abrir la vista Today ({type(exc).__name__}); "
+                        "se usan solo los datos en vivo.")
             page.wait_for_timeout(1000)
             # Guardar la sesión renovada para que dure más.
             try:
@@ -144,21 +170,33 @@ def fetch_compass_articles(see_more_clicks: int = SEE_MORE_CLICKS, log=print) ->
         finally:
             browser.close()
 
-    if not arts:
+    realtime, today = views["realtime"], views["today"]
+    if not realtime and not today:
         raise CompassError("Compass no devolvió notas (¿cambió la página o la sesión no tiene permisos?)")
     out = []
-    for a in arts.values():
+    for url in set(realtime) | set(today):
+        rt, td = realtime.get(url), today.get(url)
+        base = td or rt
+        metrics = base.get("metrics") or {}
+        mediums = {k: v for k, v in (base.get("mediums") or {}).items() if isinstance(v, (int, float))}
         out.append({
-            "url": a["url"],
-            "title": a.get("title", ""),
-            "users": int(a.get("users") or 0),
-            "pageviews": int(((a.get("metrics") or {}).get("hits::pageViews") or {}).get("value") or 0),
-            "publish_time": a.get("publishTime"),
-            "folder": a.get("folder", ""),
-            "mediums_pct": _mediums_share(a.get("mediums") or {}),
+            "url": url,
+            "title": base.get("title", ""),
+            "users_now": int(rt.get("users") or 0) if rt else 0,
+            "users_today": int(td.get("users") or 0) if td else None,
+            "pageviews": _pv(td) if td else _pv(rt),
+            "engagement_s": round(float((metrics.get("hits::avgEngagement") or {}).get("value") or 0)),
+            "rfv": round(float((metrics.get("hits::rfv") or {}).get("value") or 0), 1),
+            "publish_time": base.get("publishTime"),
+            "folder": base.get("folder", ""),
+            "authors": [x.get("name") for x in base.get("authors") or [] if x.get("name") and x.get("name") != "Unknown"],
+            "visibility": base.get("visibility", ""),
+            "mediums": mediums,
+            "mediums_pct": _mediums_share(mediums),
         })
-    out.sort(key=lambda x: -x["users"])
-    log(f"   [Marfeel] {len(out)} notas leídas de Compass en {time.time() - t0:.0f} s.")
+    out.sort(key=lambda x: -x["pageviews"])
+    log(f"   [Marfeel] {len(out)} notas leídas de Compass ({len(realtime)} en vivo, {len(today)} del día) "
+        f"en {time.time() - t0:.0f} s.")
     return out
 
 
@@ -200,7 +238,7 @@ if __name__ == "__main__":
         sys.exit(0 if login_interactive() else 1)
     try:
         for a in fetch_compass_articles()[:15]:
-            print(f"{a['users']:>6} ahora | {a['pageviews']:>8} vistas | {a['title'][:80]}")
+            print(f"{a['users_now']:>6} ahora | {a['pageviews']:>8} vistas hoy | {a['publish_time']} | {a['title'][:70]}")
     except CompassError as exc:
         print(f"[!] {exc}")
         sys.exit(1)

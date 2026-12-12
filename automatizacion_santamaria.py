@@ -778,10 +778,24 @@ def _audience_text(art: dict) -> str:
         return "Marfeel: poco tráfico (fuera de las más leídas)"
     busqueda = mf["mediums_pct"].get("search")
     extra = f", {busqueda}% desde buscadores" if busqueda else ""
-    return f"Marfeel: {mf['users']} lectores ahora, {mf['pageviews']} vistas hoy{extra}"
+    return f"Marfeel: {mf['users_now']} lectores ahora, {mf['pageviews']} vistas hoy{extra}"
 
 
-def collect_temas_candidates(medio: str) -> list[dict]:
+TEMAS_HOT_FROM_MARFEEL = 40  # Con Marfeel, las 40 notas más vistas del día entran sí o sí a la comparación
+
+
+def _prioritize_by_audience(items: list[dict], audiencia: dict | None) -> list[dict]:
+    """Pone primero las notas más vistas hoy según Marfeel; el resto sigue en su orden (más recientes)."""
+    if not audiencia:
+        return items
+    hot = [a for a in items if _story_key(a["art_url"]) in audiencia]
+    hot.sort(key=lambda a: -audiencia[_story_key(a["art_url"])]["pageviews"])
+    hot = hot[:TEMAS_HOT_FROM_MARFEEL]
+    hot_ids = {id(a) for a in hot}
+    return hot + [a for a in items if id(a) not in hot_ids]
+
+
+def collect_temas_candidates(medio: str, audiencia: dict | None = None) -> list[dict]:
     """Reúne todas las notas de hoy de todas las secciones del medio (sin el historial de Flowcards).
     Si hoy hay pocas, completa con las más recientes de días anteriores, marcadas como tal."""
     feeds, url_base = _temas_feeds_for(medio)
@@ -814,6 +828,33 @@ def collect_temas_candidates(medio: str) -> list[dict]:
                 continue
             by_key[key] = {**item, "categoria": section, "secciones": [section]}
 
+    # Los feeds solo traen lo último de cada sección: las notas de la mañana más leídas pueden no estar.
+    # Con Marfeel se suman las más vistas de hoy que falten (se verifican igual que las demás).
+    if audiencia:
+        host = url_base.split("//")[-1].split("/")[0].lower().replace("www.", "")  # url_base puede venir sin esquema
+        hoy = datetime.now(COLOMBIA_TZ).strftime("%Y-%m-%d")
+        hot = sorted((a for a in audiencia.values()
+                      if urllib.parse.urlsplit(a["url"]).netloc.lower().replace("www.", "") == host
+                      and (a.get("publish_time") or "").startswith(hoy)
+                      and _STORY_ID_RE.search(urllib.parse.urlsplit(a["url"]).path.rstrip("/"))),
+                     key=lambda a: -a["pageviews"])
+        sumadas = 0
+        for a in hot[:TEMAS_HOT_FROM_MARFEEL]:
+            key = _story_key(a["url"])
+            if key in by_key:
+                continue
+            dt = datetime.strptime(a["publish_time"][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=COLOMBIA_TZ)
+            seccion = _compass_section(a["url"])
+            item = {"art_url": a["url"], "titulo_raw": a["title"], "resumen": "", "cat_raw": seccion,
+                    "fecha": dt.strftime("%Y-%m-%d"), "hora": dt.strftime("%I:%M %p").lstrip("0"),
+                    "timestamp": dt.timestamp()}
+            if _noise_reason(item):
+                continue
+            by_key[key] = {**item, "categoria": seccion, "secciones": [seccion]}
+            sumadas += 1
+        if sumadas:
+            print(f"   [{medio}] Marfeel suma {sumadas} notas muy leídas de hoy que no estaban en los feeds.")
+
     pool_items, seen_titles = [], {}
     for art in sorted(by_key.values(), key=lambda a: a["timestamp"], reverse=True):
         title_key = _norm_title(art["titulo_raw"])
@@ -828,7 +869,7 @@ def collect_temas_candidates(medio: str) -> list[dict]:
 
     # Verificar cada nota en su página ANTES de comparar: fecha real de publicación (el RSS puede traer
     # la de actualización) y, en El Tiempo, descartar exclusivas para suscriptores, igual que en Flowcards.
-    pool_items = pool_items[:TEMAS_MAX_CANDIDATES + 30]
+    pool_items = _prioritize_by_audience(pool_items, audiencia)[:TEMAS_MAX_CANDIDATES + 30]
     check_paywall = medio == "El Tiempo"
     with ThreadPoolExecutor(max_workers=10) as pool:
         checks = list(pool.map(lambda a: inspect_article_page(a["art_url"], check_paywall=check_paywall), pool_items))
@@ -850,7 +891,7 @@ def collect_temas_candidates(medio: str) -> list[dict]:
         if extra:
             print(f"   [i] {medio} solo tiene {len(candidates)} notas de hoy; se suman {len(extra)} recientes de días anteriores (marcadas).")
         candidates += extra
-    candidates = candidates[:TEMAS_MAX_CANDIDATES]
+    candidates = _prioritize_by_audience(candidates, audiencia)[:TEMAS_MAX_CANDIDATES]
 
     for art in candidates:
         url = art["art_url"]
@@ -877,19 +918,29 @@ def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, 
     except Exception:
         return None, ""
     for model in GROQ_FALLBACK_MODELS:
-        try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_completion_tokens=max_tokens,
-                response_format={"type": "json_object"},
-            )
-            content = resp.choices[0].message.content
-            if content:
-                return json.loads(content), model
-        except Exception as exc:
-            print(f"   [i] {model} no entregó el ranking ({type(exc).__name__}: {str(exc)[:160]}); probando otro modelo.")
+        for intento in (1, 2):
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                    temperature=0.2,
+                    max_completion_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                )
+                content = resp.choices[0].message.content
+                if content:
+                    return json.loads(content), model
+                break
+            except Exception as exc:
+                # 429 = cupo por minuto agotado (p. ej. justo después del ranking del otro medio): esperar y reintentar.
+                if intento == 1 and getattr(exc, "status_code", None) == 429:
+                    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(exc))
+                    espera = min(40.0, (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 20.0) + 1
+                    print(f"   [i] {model} pidió esperar (límite por minuto de Groq); se reintenta en {espera:.0f} s.")
+                    time.sleep(espera)
+                    continue
+                print(f"   [i] {model} no entregó el ranking ({type(exc).__name__}: {str(exc)[:160]}); probando otro modelo.")
+                break
     return None, ""
 
 
@@ -1042,7 +1093,7 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
     """Arma los 8 Temas del Día de un medio. Devuelve {medio, items, criterio, fuente, candidatas, de_hoy}.
     `on_step` se llama al terminar cada etapa (para la barra de progreso)."""
     step = on_step or (lambda: None)
-    candidates = collect_temas_candidates(medio)
+    candidates = collect_temas_candidates(medio, audiencia)
     step()
     result = {"medio": medio, "items": [], "criterio": "", "fuente": "",
               "candidatas": len(candidates), "de_hoy": sum(1 for a in candidates if a["es_de_hoy"])}
@@ -1104,7 +1155,7 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
             "motivo_ranking": p.get("motivo") or "—",
             "seo_score": p.get("puntaje") or 0,
             "analysis_source": fuente,
-            "mf_users": (art.get("mf") or {}).get("users"),
+            "mf_users": (art.get("mf") or {}).get("users_now"),
             "mf_pageviews": (art.get("mf") or {}).get("pageviews"),
         })
         art.pop("mf", None)
@@ -1207,7 +1258,96 @@ def _fill_temas_sheet(ws, ranking: dict) -> None:
         ws.column_dimensions[col].width = width
 
 
-def export_temas_del_dia(rankings: list[dict], work_dir: str) -> str | None:
+MEDIO_POR_HOST = {"eltiempo.com": "El Tiempo", "portafolio.co": "Portafolio"}
+
+
+def _compass_section(url: str) -> str:
+    parts = [p for p in urllib.parse.urlsplit(url).path.split("/") if p][:-1][:2]
+    return " / ".join(p.replace("-", " ").capitalize() for p in parts) or "Portada"
+
+
+def _fill_marfeel_sheet(wb, compass: list[dict], rankings: list[dict]) -> int:
+    """Hoja 'Métricas Marfeel': notas publicadas HOY con su audiencia del día. Devuelve cuántas filas escribe."""
+    from openpyxl.formatting.rule import DataBarRule
+    now = datetime.now(COLOMBIA_TZ)
+    today = now.strftime("%Y-%m-%d")
+    puestos = {}
+    for r in rankings:
+        for art in r.get("items", []):
+            puestos[_story_key(art.get("url_original") or art.get("art_url", ""))] = f"{r['medio']} #{art['ranking']}"
+
+    rows = []
+    for a in compass:
+        if not (a.get("publish_time") or "").startswith(today):
+            continue
+        host = urllib.parse.urlsplit(a["url"]).netloc.lower().replace("www.", "")
+        medio = MEDIO_POR_HOST.get(host)
+        if medio:
+            rows.append((medio, a))
+    rows.sort(key=lambda x: -x[1]["pageviews"])
+
+    ws = wb.create_sheet("Métricas Marfeel")
+    headers = ["#", "Medio", "Título", "Sección", "Publicada", "Autores", "Vistas hoy", "Usuarios hoy",
+               "Lectores ahora", "Lectura media (s)", "RFV", "% Buscadores", "% Redes", "% Directo",
+               "% Interno", "Temas del Día", "URL"]
+    widths = [5, 12, 70, 24, 10, 28, 12, 13, 13, 12, 8, 12, 10, 10, 10, 15, 60]
+    thin = Side(style="thin", color="C9D5E3")
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    title = ws.cell(row=1, column=1, value="MÉTRICAS MARFEEL: NOTAS PUBLICADAS HOY")
+    title.font = Font(bold=True, size=14, color="FFFFFF")
+    title.fill = PatternFill("solid", fgColor="0F1B2D")
+    ws.row_dimensions[1].height = 24
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
+    note = ws.cell(row=2, column=1, value=(
+        f"Datos de Marfeel Compass tomados el {now:%d/%m/%Y} a las {now:%I:%M %p}. Solo notas publicadas el "
+        f"{now:%d/%m/%Y}, entre las ~300 más vistas del día en Compass. Vistas, usuarios y fuentes son el "
+        "acumulado de hoy; 'Lectores ahora' es el momento de la consulta."))
+    note.font = Font(italic=True, size=10, color="3E4D5E")
+    note.alignment = Alignment(wrap_text=True, vertical="center")
+    ws.row_dimensions[2].height = 30
+
+    for col, (h, w) in enumerate(zip(headers, widths), 1):
+        c = ws.cell(row=3, column=col, value=h)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1B2E4A")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.column_dimensions[get_column_letter(col)].width = w
+    ws.row_dimensions[3].height = 30
+
+    for i, (medio, a) in enumerate(rows, 1):
+        r = i + 3
+        pct = a.get("mediums_pct") or {}
+        puesto = puestos.get(_story_key(a["url"]), "")
+        values = [i, medio, a["title"], _compass_section(a["url"]), (a.get("publish_time") or "")[11:16],
+                  ", ".join(a.get("authors") or []), a["pageviews"], a.get("users_today"), a.get("users_now"),
+                  a.get("engagement_s"), a.get("rfv"), pct.get("search", 0), pct.get("social", 0),
+                  pct.get("direct", 0), pct.get("internal", 0), puesto, a["url"]]
+        for col, v in enumerate(values, 1):
+            c = ws.cell(row=r, column=col, value=v)
+            c.border = Border(bottom=thin)
+            c.alignment = Alignment(vertical="center", wrap_text=col in (3, 6))
+            if i % 2 == 0:
+                c.fill = PatternFill("solid", fgColor="EEF1F4")
+            if col in (7, 8, 9):
+                c.number_format = "#,##0"
+        ws.cell(row=r, column=3).hyperlink = a["url"]
+        ws.cell(row=r, column=3).font = Font(color="1F57B8", underline="single")
+        if puesto:
+            ws.cell(row=r, column=16).font = Font(bold=True, color="B45309")
+
+    if rows:
+        last = len(rows) + 3
+        ws.conditional_formatting.add(f"G4:G{last}", DataBarRule(start_type="min", end_type="max", color="3D7BE0"))
+        ws.conditional_formatting.add(f"I4:I{last}", DataBarRule(start_type="min", end_type="max", color="F2B807"))
+        ws.auto_filter.ref = f"A3:{get_column_letter(len(headers))}{last}"
+    else:
+        ws.cell(row=4, column=1, value="Compass no tenía notas publicadas hoy entre las más vistas.")
+    ws.freeze_panes = "D4"
+    return len(rows)
+
+
+def export_temas_del_dia(rankings: list[dict], work_dir: str, compass: list[dict] | None = None) -> str | None:
     """Guarda 'TEMAS DEL DÍA.xlsx' en dist con una hoja por medio (8 puestos cada una).
     `rankings` es la lista que devuelve select_temas_del_dia para cada medio."""
     rankings = [r for r in rankings if r]
@@ -1236,6 +1376,7 @@ def export_temas_del_dia(rankings: list[dict], work_dir: str) -> str | None:
         for ws, ranking in zip(sheets, rankings):
             ws.title = ranking["medio"][:31]
             _fill_temas_sheet(ws, ranking)
+        filas_marfeel = _fill_marfeel_sheet(wb, compass, rankings) if compass else 0
         wb.active = 0
 
         wb.save(target_file)
@@ -1246,6 +1387,8 @@ def export_temas_del_dia(rankings: list[dict], work_dir: str) -> str | None:
                 pass
         resumen = ", ".join(f"{r['medio']} ({len(r['items'])})" for r in rankings)
         print(f"\n[LISTO] Guardado 'TEMAS DEL DÍA.xlsx' con el Top {TEMAS_TOTAL} de: {resumen}.")
+        if filas_marfeel:
+            print(f"   Hoja 'Métricas Marfeel': {filas_marfeel} notas publicadas hoy con su audiencia del día.")
         return target_file
     except PermissionError:
         print("\n[ERROR CRÍTICO] 'TEMAS DEL DÍA.xlsx' en dist está abierto en Excel. Ciérrelo para actualizar.")
@@ -1958,7 +2101,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
                     print(f"   #{art['ranking']} [{len(art['titulo_temas_25'])} chars] \"{art['titulo_temas_25']}\" "
                           f"({', '.join(art['secciones'])} · {art['hora']}) -> {art['motivo_ranking']}")
             top_8.extend(ranking["items"])
-        export_temas_del_dia(rankings, dist_dir)
+        export_temas_del_dia(rankings, dist_dir, compass=list(audiencia.values()))
 
     print(f"\nEspere un momento, finalizando proceso. (100%)")
 
