@@ -1733,6 +1733,7 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             article_data.update(heuristic_analysis)
 
         mf = audiencia.get(_story_key(art_url)) if audiencia else None
+        article_data["eleccion"] = "marfeel" if mf else ("reciente" if audiencia else "sin_marfeel")
         if mf:
             article_data["mf_users"] = mf["users_now"]
             article_data["mf_pageviews"] = mf["pageviews"]
@@ -1786,6 +1787,21 @@ def thin_border():
     s = Side(style="thin", color="B0BEC5")
     return Border(left=s, right=s, top=s, bottom=s)
 
+def _miles(n) -> str:
+    return f"{int(n or 0):,}".replace(",", ".")
+
+
+def _flowcard_choice_label(art: dict) -> tuple[str, str]:
+    """Texto y color de la columna ELEGIDA POR del Excel de Flowcards."""
+    eleccion = art.get("eleccion")
+    if eleccion == "marfeel":
+        return (f"Marfeel: {_miles(art.get('mf_users'))} lectores ahora, "
+                f"{_miles(art.get('mf_pageviews'))} vistas hoy", "1B5E20")
+    if eleccion == "reciente":
+        return "Más reciente (sin datos en Marfeel)", "616161"
+    return "Más reciente (Marfeel no disponible)", "9E9E9E"
+
+
 def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -1799,6 +1815,8 @@ def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
     encabezados = ["✔", "Titulo", "URL SIN AMP", "CATEGORÍA", "Fecha", "Resumen"]
     if is_el_tiempo:
         encabezados.extend(["POTENCIAL", "PUNTAJE SEO", "MOTIVO SEO", "KEYWORD", "FUENTE ANALISIS"])
+    encabezados.append("ELEGIDA POR")
+    col_eleccion = len(encabezados)
 
     hdr_fill = PatternFill("solid", fgColor="000000")
     hdr_font = Font(name="Century Gothic", bold=True, color="FFFFFF", size=11)
@@ -1916,6 +1934,13 @@ def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
             cl.font = Font(name="Century Gothic", bold=True, size=9, color="424242")
             cl.alignment = Alignment(horizontal="center", vertical="center")
 
+        texto_eleccion, color_eleccion = _flowcard_choice_label(art)
+        cm = ws.cell(row=r, column=col_eleccion, value=texto_eleccion)
+        cm.border = thin_border()
+        cm.fill = relleno
+        cm.font = Font(name="Century Gothic", bold=True, size=9, color=color_eleccion)
+        cm.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
     dv = DataValidation(
         type="list",
         formula1='" ,✔"',
@@ -1952,6 +1977,7 @@ def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
         ws.column_dimensions["I"].width = 42
         ws.column_dimensions["J"].width = 24
         ws.column_dimensions["K"].width = 18
+    ws.column_dimensions[get_column_letter(col_eleccion)].width = 34
 
     try:
         wb.save(output_path)
