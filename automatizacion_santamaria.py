@@ -795,6 +795,27 @@ def _prioritize_by_audience(items: list[dict], audiencia: dict | None) -> list[d
     return hot + [a for a in items if id(a) not in hot_ids]
 
 
+FLOWCARD_FRESH_HOURS = 6  # Flowcards: Marfeel solo reordena las notas de las últimas 6 h de cada sección
+
+
+def _order_by_momentum(items: list[dict], audiencia: dict | None, url_field: str = "art_url") -> list[dict]:
+    """Flowcards: entre las notas frescas, primero las que más lectores tienen AHORA en Marfeel
+    (y luego más vistas hoy); las frescas sin datos siguen por fecha y al final las viejas."""
+    if not audiencia or not items:
+        return items
+    newest = max(float(i.get("timestamp", 0) or 0) for i in items)
+    cutoff = newest - FLOWCARD_FRESH_HOURS * 3600
+
+    def mf(i):
+        return audiencia.get(_story_key(i[url_field]))
+
+    fresh = [i for i in items if float(i.get("timestamp", 0) or 0) >= cutoff]
+    old = [i for i in items if float(i.get("timestamp", 0) or 0) < cutoff]
+    hot = sorted((i for i in fresh if mf(i)), key=lambda i: (-mf(i)["users_now"], -mf(i)["pageviews"]))
+    cold = sorted((i for i in fresh if not mf(i)), key=lambda i: -float(i.get("timestamp", 0) or 0))
+    return hot + cold + old
+
+
 def collect_temas_candidates(medio: str, audiencia: dict | None = None) -> list[dict]:
     """Reúne todas las notas de hoy de todas las secciones del medio (sin el historial de Flowcards).
     Si hoy hay pocas, completa con las más recientes de días anteriores, marcadas como tal."""
@@ -1639,15 +1660,17 @@ def _noise_reason(item_data: dict) -> str | None:
     return None
 
 
-def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False) -> dict | None:
-    """Extrae el primer articulo valido de un feed RSS (el mas reciente).
-    Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
+def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False,
+                      audiencia: dict | None = None) -> dict | None:
+    """Extrae el primer articulo valido de un feed RSS (el mas reciente; con Marfeel, la nota fresca
+    que más lectores está atrayendo). Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
     print(f"\n>> [{label}] Buscando en {feed_url}")
     parsed_items, error = _parse_feed_items(feed_url)
     if error:
         print(f"   [!] {error}")
         return None
 
+    parsed_items = _order_by_momentum(parsed_items, audiencia)
     for item_data in parsed_items:
         art_url = item_data["art_url"]
 
@@ -1709,14 +1732,20 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             heuristic_analysis["analysis_source"] = "Heuristico"
             article_data.update(heuristic_analysis)
 
-        print(f"   OK -> \"{titulo_3}\" | {item_data['fecha']} {item_data['hora']}")
+        mf = audiencia.get(_story_key(art_url)) if audiencia else None
+        if mf:
+            article_data["mf_users"] = mf["users_now"]
+            article_data["mf_pageviews"] = mf["pageviews"]
+        extra = f" | Marfeel: {mf['users_now']} lectores ahora, {mf['pageviews']} vistas hoy" if mf else ""
+        print(f"   OK -> \"{titulo_3}\" | {item_data['fecha']} {item_data['hora']}{extra}")
         return article_data
 
     print(f"   [!] Omitido (Todos los artículos de esta categoría ya fueron agregados o descartados).")
     return None
 
 
-def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen_urls: set, check_paywall: bool = False) -> dict | None:
+def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen_urls: set, check_paywall: bool = False,
+                         audiencia: dict | None = None) -> dict | None:
     """Busca en multiples feeds RSS y devuelve el articulo mas reciente no repetido.
     Usado para las categorias agrupadas de Portafolio.
     
@@ -1727,7 +1756,8 @@ def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen_urls: 
     
     for feed_url in feed_urls:
         # Usamos seen_urls normal: ya cubre URLs ya confirmadas en grupos anteriores
-        art = fetch_top_article(feed_url, label, url_base, seen_urls, check_paywall=check_paywall)
+        art = fetch_top_article(feed_url, label, url_base, seen_urls, check_paywall=check_paywall,
+                                audiencia=audiencia)
         if art:
             candidates.append(art)
             candidate_urls.append(art["url_original"])
@@ -1737,6 +1767,7 @@ def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen_urls: 
     
     # Ordenar por fecha+hora descendente y devolver el mas reciente
     candidates.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+    candidates = _order_by_momentum(candidates, audiencia, url_field="url_original")
     winner = candidates[0]
     
     # Revertir del seen_urls los candidatos que NO ganaron,
@@ -1995,6 +2026,11 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
         except Exception:
             pass
 
+    # Marfeel: una sola lectura de Compass para Flowcards y Temas del Día.
+    audiencia = load_compass_audience() if (run_flowcards or temas_media) else {}
+    if run_flowcards and audiencia:
+        print("   Flowcards: en cada sección se prefiere la nota reciente que más lectores tiene ahora en Marfeel.")
+
     articles = []
     if run_flowcards and run_el_tiempo:
         for site_name, config in SITES.items():
@@ -2009,7 +2045,8 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
             cat_results = {}
             with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as pool:
                 future_map = {
-                    pool.submit(fetch_top_article, url, cat_label, url_base, seen_urls_et, check_paywall=is_eltiempo): cat_label
+                    pool.submit(fetch_top_article, url, cat_label, url_base, seen_urls_et, check_paywall=is_eltiempo,
+                                audiencia=audiencia): cat_label
                     for cat_label, url in cat_order
                 }
                 for future in as_completed(future_map):
@@ -2053,7 +2090,8 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
         for group_label, feed_list in feeds_grouped_dict.items():
             pct = int((current_task / total_tasks) * 100)
             print(f"\nEspere un momento, buscando noticias para Portafolio - {group_label} ({pct}%)")
-            art = fetch_top_from_group(feed_list, group_label, p_url_base, p_seen_urls, check_paywall=False)
+            art = fetch_top_from_group(feed_list, group_label, p_url_base, p_seen_urls, check_paywall=False,
+                                       audiencia=audiencia)
             current_task += 1
             if art:
                 title_key = art["titulo_raw"].strip().lower()
@@ -2085,7 +2123,6 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     if temas_media:
         print(f"\n--- PROCESANDO TEMAS DEL DÍA (Top {TEMAS_TOTAL} por medio con análisis comparativo) ---")
         rankings = []
-        audiencia = load_compass_audience()
         progress = {"done": current_task}
         for medio in temas_media:
             def _step(medio=medio):
