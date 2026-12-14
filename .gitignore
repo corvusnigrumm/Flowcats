@@ -25,3 +25,6 @@ dist_actualizado/
 
 # Borradores y duplicados
 Untitled-*.html
+
+# Token de Marfeel Compass (credencial de 2 semanas)
+marfeel_token.json

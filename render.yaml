@@ -11,3 +11,7 @@ services:
         value: 3.11.0
       - key: GROQ_API_KEY
         sync: false
+      # Clave para que Flowcats.exe envíe el acceso de Marfeel (botón "Enviar a la web").
+      # La misma clave se escribe una vez en el .exe.
+      - key: MARFEEL_LINK_KEY
+        sync: false

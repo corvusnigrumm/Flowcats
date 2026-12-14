@@ -271,6 +271,7 @@ td a{font-weight:700;color:var(--pencil-ink)}
 <header class="top">
   <div class="brand">Flowcats<small>Mesa de edición nocturna, versión 4.1</small></div>
   <div class="engine" id="engine"><i></i><span>Conectando…</span></div>
+  <div class="engine off" id="mfChip" title="El acceso a Marfeel se conecta desde Flowcats.exe en el PC: botón «Enviar a la web»."><i></i><span>Marfeel…</span></div>
   <div class="today" id="today"></div>
 </header>
 <div class="masthead-rule" aria-hidden="true"></div>
@@ -489,6 +490,14 @@ function applyStatus(s){
   engine.querySelector('span').textContent = s.groq_active
     ? `Groq conectado (${document.querySelector('[data-model]').textContent})`
     : 'Sin clave de Groq: se ordena por reglas';
+
+  const mf = s.marfeel || {};
+  const mfChip = $('#mfChip');
+  mfChip.classList.toggle('off', !mf.connected);
+  const mfDays = Math.max(1, Math.floor(mf.days_left || 0));
+  mfChip.querySelector('span').textContent = mf.connected
+    ? `Marfeel conectado · vence en ${mfDays} ${mfDays === 1 ? 'día' : 'días'}`
+    : 'Marfeel sin conectar · envíalo desde el .exe';
 
   if (s.running && !state.running) setRunning(true);
   if (s.running || state.running){

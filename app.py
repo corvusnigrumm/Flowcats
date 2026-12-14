@@ -12,6 +12,7 @@ Mesa de Redacción Automatizada:
 import os
 import sys
 import io
+import hmac
 import json
 import threading
 import time
@@ -35,6 +36,7 @@ from automatizacion_santamaria import (
     GROQ_MODEL,
     export_temas_del_dia
 )
+import marfeel_compass
 
 app = FastAPI(
     title="Flowcats v2.0 — Sala de Redacción Automatizada",
@@ -268,9 +270,38 @@ def api_get_status():
             "status": execution_state["status"],
             "logs": execution_state["logs"],
             "groq_active": has_groq,
+            "marfeel": marfeel_compass.token_status(),
             "files": execution_state["files_generated"],
             "topics": execution_state["topics"]
         }
+
+
+class MarfeelLinkRequest(BaseModel):
+    token: str
+    key: str
+
+
+@app.post("/api/marfeel/token")
+def api_marfeel_link(req: MarfeelLinkRequest):
+    """Recibe desde el .exe el acceso de Marfeel Compass (token de 2 semanas). Protegido con la clave
+    MARFEEL_LINK_KEY configurada en Render: sin ella nadie puede cambiar el acceso de la web."""
+    expected = os.environ.get("MARFEEL_LINK_KEY", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="la web no tiene configurada la variable MARFEEL_LINK_KEY en Render")
+    if not hmac.compare_digest(req.key.strip().encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="la clave de vinculación no coincide con MARFEEL_LINK_KEY")
+    token = req.token.strip()
+    try:
+        marfeel_compass.check_token(token)
+        exp = marfeel_compass.save_token(token)
+    except marfeel_compass.CompassError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"no se pudo comprobar el acceso con Marfeel ({type(exc).__name__})")
+    vence = time.strftime("%d/%m", time.localtime(exp))
+    with state_lock:
+        execution_state["logs"].append(f"[✓] Marfeel conectado desde el PC; el acceso vale hasta el {vence}.")
+    return {"ok": True, "expires": vence, "days_left": round((exp - time.time()) / 86400, 1)}
 
 
 @app.get("/api/download/{filename:path}")

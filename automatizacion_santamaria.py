@@ -445,7 +445,7 @@ GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 # código con la variable GROQ_MODEL (en .env o en Render). Si falla, se prueban los de respaldo.
 GROQ_MODEL = (os.environ.get("GROQ_MODEL") or "qwen/qwen3.8-27b").strip()
 GROQ_FALLBACK_MODELS = [GROQ_MODEL] + [
-    m for m in ("qwen/qwen3.6-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b") if m != GROQ_MODEL
+    m for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b") if m != GROQ_MODEL
 ]
 GROQ_TIMEOUT = 25
 
@@ -669,6 +669,8 @@ TEMAS_SHORTLIST = 14         # Mínimo de candidatas: si hoy hay menos, se compl
 TEMAS_MAX_CANDIDATES = 70    # Tope de notas que entran al análisis comparativo
 TEMAS_MAX_PER_SECTION = 2    # Variedad de secciones en el modo heurístico
 TEMAS_FIRST_ROW = 3          # La plantilla deja filas 1-2 para título y encabezados
+TEMAS_RESERVA = 4            # Puestos suplentes que se piden a la IA por si se descarta un tema repetido
+TEMAS_LISTADO_MAX_CHARS = 12000  # Tope del listado que va a la IA (~3.800 tokens) por el límite por minuto de Groq
 
 # Nombre legible de cada feed de Portafolio: el ranking compara entre secciones reales,
 # no entre los grupos de Flowcards.
@@ -731,6 +733,29 @@ def _similar_titles(a: str, b: str) -> bool:
     return len(ta & tb) / min(len(ta), len(tb)) >= 0.6
 
 
+def _same_topic(a: str, b: str) -> bool:
+    """True si dos etiquetas de tema de la IA nombran el mismo asunto ("reforma tributaria" y
+    "tributaria" lo son; "precio del dólar" y "precio del petróleo" no)."""
+    ta, tb = _topic_tokens(a), _topic_tokens(b)
+    if not ta or not tb:
+        return False
+    return ta <= tb or tb <= ta
+
+
+def _topic_tokens(text: str) -> set:
+    """Como _title_tokens, pero conserva siglas de 3 letras (JEP, IVA, PIB) que suelen nombrar el tema."""
+    return {w for w in _norm_title(text).split() if len(w) >= 3 and w not in STOP_WORDS}
+
+
+def _title_covers_topic(tema: str, titulo: str) -> bool:
+    """True si el titular nombra el tema de otro puesto: todas sus palabras clave si son 2,
+    o todas menos una si son más (la IA a veces etiqueta igual asunto con otro nombre)."""
+    tt = _topic_tokens(tema)
+    if len(tt) < 2:
+        return False
+    return len(tt & _topic_tokens(titulo)) >= max(2, len(tt) - 1)
+
+
 def _to_int(value, default: int) -> int:
     try:
         return int(float(value))
@@ -744,22 +769,68 @@ def _plain_text(text: str, limit: int) -> str:
     return clean[:limit]
 
 
+MARFEEL_WEB_URL_DEFAULT = "https://flowcats-web.onrender.com"
+
+
+def marfeel_web_link() -> tuple[str, str]:
+    """(URL de la versión web, clave de vinculación) para enviarle el token de Marfeel desde el .exe.
+    Se configuran en .env con FLOWCATS_WEB_URL y MARFEEL_LINK_KEY."""
+    load_dotenv_simple()
+    url = (os.environ.get("FLOWCATS_WEB_URL") or MARFEEL_WEB_URL_DEFAULT).strip()
+    return url, os.environ.get("MARFEEL_LINK_KEY", "").strip()
+
+
+def save_env_value(name: str, value: str) -> str:
+    """Guarda NOMBRE=valor en el .env del programa (el que ya exista junto al exe o al proyecto)."""
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        paths = [os.path.join(exe_dir, ".env"), os.path.join(os.path.dirname(exe_dir), ".env")]
+    else:
+        paths = [os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")]
+    path = next((p for p in paths if os.path.exists(p)), paths[0])
+    lines = []
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = [ln for ln in fh.read().splitlines() if not ln.strip().startswith(f"{name}=")]
+    lines.append(f"{name}={value}")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.environ[name] = value
+    return path
+
+
+def _push_marfeel_token_to_web(marfeel_compass) -> None:
+    """Si el token se renovó en esta corrida y la web está vinculada, se le envía sin frenar el proceso."""
+    url, key = marfeel_web_link()
+    if not key or not getattr(marfeel_compass, "last_renewed", 0):
+        return
+
+    def work():
+        try:
+            marfeel_compass.send_token_to_web(url, key)
+            print("   [Marfeel] Token nuevo enviado también a la versión web.")
+        except Exception as exc:
+            print(f"   [i] Marfeel: no se pudo actualizar la versión web ({exc}).")
+    threading.Thread(target=work, daemon=True).start()
+
+
 def load_compass_audience() -> dict:
-    """Audiencia en vivo de Marfeel Compass por nota ({clave_de_nota: datos}). Vacío si no hay sesión
-    (por ejemplo en Render) o si la lectura falla: Temas del Día sigue funcionando sin estos datos."""
+    """Audiencia en vivo de Marfeel Compass por nota ({clave_de_nota: datos}). Vacío si Marfeel no está
+    conectado o si la lectura falla: Temas del Día sigue funcionando sin estos datos."""
     try:
         import marfeel_compass
     except ImportError:
         return {}
-    if not marfeel_compass.find_session_file():
-        print("   [i] Marfeel: no hay sesión guardada; el ranking se arma sin audiencia real.")
+    if not marfeel_compass.is_configured():
+        print("   [i] Marfeel no está conectado; el ranking se arma sin audiencia real.")
         return {}
-    print("\n>> Leyendo la audiencia en vivo de Marfeel Compass (puede tardar un minuto)...")
+    print("\n>> Leyendo la audiencia en vivo de Marfeel Compass...")
     try:
         arts = marfeel_compass.fetch_compass_articles()
     except Exception as exc:
         print(f"   [!] Marfeel: {exc}. El ranking se arma sin audiencia real.")
         return {}
+    _push_marfeel_token_to_web(marfeel_compass)
     return {_story_key(a["url"]): a for a in arts}
 
 
@@ -939,7 +1010,7 @@ def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, 
     except Exception:
         return None, ""
     for model in GROQ_FALLBACK_MODELS:
-        for intento in (1, 2):
+        for intento in (1, 2, 3):
             try:
                 resp = client.chat.completions.create(
                     model=model,
@@ -954,9 +1025,10 @@ def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, 
                 break
             except Exception as exc:
                 # 429 = cupo por minuto agotado (p. ej. justo después del ranking del otro medio): esperar y reintentar.
-                if intento == 1 and getattr(exc, "status_code", None) == 429:
+                # Sin "try again in", el cupo del minuto lo tomó la petición anterior: se espera a que se renueve.
+                if intento < 3 and getattr(exc, "status_code", None) == 429:
                     m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(exc))
-                    espera = min(40.0, (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 20.0) + 1
+                    espera = min(62.0, (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 62.0) + 1
                     print(f"   [i] {model} pidió esperar (límite por minuto de Groq); se reintenta en {espera:.0f} s.")
                     time.sleep(espera)
                     continue
@@ -972,18 +1044,40 @@ def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int,
         return None
     now = datetime.now(COLOMBIA_TZ)
     perfil = "diario general de Colombia" if medio == "El Tiempo" else "diario económico y de negocios de Colombia"
+    # El plan gratuito de Groq admite ~7.000 tokens de entrada por minuto (qwen) y 8.000 en total (gpt-oss):
+    # con muchas candidatas (El Tiempo llega a 70) se acorta el resumen y, si aún no cabe, se dejan fuera
+    # las últimas de la lista (las menos leídas en Marfeel y las más antiguas).
+    resumen_max = 180 if len(candidates) <= 30 else 100 if len(candidates) <= 45 else 45
+    if con_audiencia:
+        resumen_max = min(resumen_max, 100)
     lines = []
     for i, art in enumerate(candidates, 1):
         marca = "" if art["es_de_hoy"] else " [DÍA ANTERIOR]"
         secciones = ", ".join(art["secciones"])
-        audiencia = f" | {_audience_text(art)}" if con_audiencia else ""
-        lines.append(f"{i}. [{secciones}] {art['hora']}{marca} | {art['titulo_raw']} | "
-                     f"{_plain_text(art.get('resumen', ''), 110 if con_audiencia else 180)}{audiencia}")
+        audiencia = ""
+        if con_audiencia:
+            audiencia = f" | {_audience_text(art)}" if art.get("mf") else " | Marfeel: poco tráfico"
+        horas = max(0, int((now.timestamp() - float(art.get("timestamp") or 0)) // 3600))
+        edad = "hace menos de 1 h" if horas == 0 else f"hace {horas} h"
+        lines.append(f"{i}. [{secciones}] {art['hora']} ({edad}){marca} | {art['titulo_raw']} | "
+                     f"{_plain_text(art.get('resumen', ''), resumen_max)}{audiencia}")
+    while len(lines) > 20 and sum(len(line) + 1 for line in lines) > TEMAS_LISTADO_MAX_CHARS:
+        lines.pop()
+    if len(lines) < len(candidates):
+        print(f"   [i] {medio}: a la IA van las {len(lines)} notas con más lectores y más recientes "
+              f"(de {len(candidates)}), para no pasar el límite por minuto de Groq.")
+        candidates = candidates[:len(lines)]  # los ids que devuelva la IA siguen valiendo en la lista completa
     listado = "\n".join(lines)
+    # Suplentes: si al depurar temas repetidos se cae un puesto, se completa con ellos y no con el heurístico.
+    wanted = min(wanted, len(candidates))
+    total = min(len(candidates), wanted + TEMAS_RESERVA)
+    reserva = total - wanted
     criterio_audiencia = (
         "\n   Cada nota trae datos REALES de Marfeel (lectores en este momento y vistas de hoy): úsalos como la "
-        "prueba principal de este criterio. Una nota muy leída debe subir, pero no supera a otra de mucho más "
-        "impacto solo por tráfico. Cuando las cifras de Marfeel pesen en un puesto, cítalas en el motivo."
+        "prueba principal de este criterio. Pesan más los lectores EN ESTE MOMENTO: las vistas de hoy se acumulan "
+        "desde la madrugada y favorecen a las notas de la mañana aunque ya estén superadas. Una nota muy leída "
+        "debe subir, pero no supera a otra de mucho más impacto solo por tráfico. Cuando las cifras de Marfeel "
+        "pesen en un puesto, cítalas en el motivo."
     ) if con_audiencia else ""
 
     prompt = f"""Eres el editor jefe de portada de {medio} ({perfil}).
@@ -997,24 +1091,27 @@ ORDEN OBLIGATORIO: el puesto 1 es la nota MÁS importante del día y el puesto {
 CRITERIOS, en orden de peso:
 1. Impacto: a cuántas personas afecta y qué tan grave o trascendente es (país, bolsillo, seguridad, salud, instituciones).
 2. Interés de audiencia y de búsqueda: lo que la gente está buscando o comentando hoy.{criterio_audiencia}
-3. Novedad: un hecho nuevo de hoy pesa más que un seguimiento o una nota de días anteriores.
+3. Actualidad: la portada debe verse al día a esta hora. Un hecho nuevo pesa más que un seguimiento, y una nota de hace pocas horas pesa más que una de la madrugada con peso parecido. Si una nota más reciente actualiza, desmiente o deja atrás a otra (por ejemplo "Rappi busca comprador" y después "Rappi niega la venta"), la vieja queda FUERA.
 4. Utilidad para el lector: servicio, cifras, decisiones de dinero.
-5. Variedad: no pongas dos notas del mismo hecho; si dos notas pesan parecido, reparte entre secciones.
+5. Variedad: cada puesto es un TEMA distinto. Si varias notas tratan el mismo asunto (por ejemplo dos notas sobre la reforma tributaria, o dos sobre el mismo arresto, aunque sean ángulos distintos), elige solo una: la que trae la última versión de los hechos (normalmente la más reciente), y deja las demás fuera. Si dos notas pesan parecido, reparte entre secciones.
 Las notas marcadas [DÍA ANTERIOR] solo entran si no hay suficientes notas de hoy con peso.
 
+Después del puesto {wanted} agrega {reserva} puestos SUPLENTES (del {wanted + 1} al {total}), también de temas distintos a todos los anteriores: se usan solo si hay que reemplazar alguno.
+
 Para CADA puesto entrega:
+- "tema": el asunto de fondo en 2 a 4 palabras (ej.: "reforma tributaria", "arresto ministra de Minas", "precio del dólar"). Dos puestos nunca pueden tener el mismo tema.
 - "motivo": una o dos frases que COMPAREN con los puestos vecinos. Del puesto 2 en adelante di por qué queda por debajo de la anterior y por encima de la siguiente, nombrando esos temas (ej.: "Va detrás de la reforma pensional porque afecta a menos personas, pero por encima del clásico porque mueve el bolsillo de todos"). En el puesto 1 di por qué ninguna otra la supera. Nada genérico ni que sirva para cualquier nota.
 - "titular_25": titular de portada de 15 a 24 caracteres (nunca más de 25), con sujeto y verbo o frase con sentido, sin terminar en preposición.
 - "puntaje": peso editorial de 0 a 100; nunca sube al bajar de puesto.
 
 Responde SOLO con JSON:
 {{"criterio_general": "dos frases sobre qué marca la agenda de hoy",
- "ranking": [{{"puesto": 1, "id": 12, "puntaje": 95, "titular_25": "...", "motivo": "..."}}]}}
-Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lista."""
+ "ranking": [{{"puesto": 1, "id": 12, "tema": "...", "puntaje": 95, "titular_25": "...", "motivo": "..."}}]}}
+Exactamente {total} elementos en "ranking" ({wanted} puestos + {reserva} suplentes), con ids y temas distintos tomados de la lista."""
 
     system = ("Eres un editor jefe de portada con criterio periodístico riguroso. Comparas notas entre sí, "
               "justificas cada puesto con argumentos concretos y respondes únicamente en JSON.")
-    data, model = _groq_json(system, prompt, 6000)
+    data, model = _groq_json(system, prompt, 4500)
     if not data or not isinstance(data.get("ranking"), list):
         print(f"   [!] La IA no devolvió un ranking válido para {medio}; se usa el ranking heurístico.")
         return None
@@ -1029,6 +1126,7 @@ Exactamente {wanted} elementos en "ranking", con ids distintos tomados de la lis
         picked.append({
             "idx": idx,
             "puntaje": max(0, min(100, _to_int(entry.get("puntaje"), 0))),
+            "tema": _plain_text(entry.get("tema", ""), 60),
             "titular_25": str(entry.get("titular_25", "") or "").strip(),
             "motivo": _plain_text(entry.get("motivo", ""), 600),
         })
@@ -1135,12 +1233,32 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
         fuente = f"Groq ({model})"
     else:
         shortlist, criterio, fuente = [], "", "Heurístico"
-    # La IA a veces elige dos notas del mismo hecho (o la misma nota con otra URL): se deja la mejor ubicada.
+    # La IA a veces elige dos notas del mismo hecho o del mismo tema (o la misma nota con otra URL):
+    # el tema conserva el puesto mejor ubicado, pero con la nota MÁS RECIENTE (la de la mañana suele quedar
+    # superada por la de la tarde), y los suplentes que pidió el ranking ocupan los puestos que quedan libres.
     unique, dropped = [], set()
     for p in shortlist:
-        if _is_repeat(candidates[p["idx"]], [candidates[u["idx"]] for u in unique]):
-            dropped.add(p["idx"])
-            print(f"   [i] {medio}: se descarta una nota repetida en el ranking: {candidates[p['idx']]['titulo_raw'][:80]}")
+        if len(unique) >= wanted:
+            break
+        art = candidates[p["idx"]]
+        repeated = next((u for u in unique if _is_repeat(art, [candidates[u["idx"]]])), None)
+        same_topic = repeated or next((u for u in unique
+                                       if _same_topic(p.get("tema", ""), u.get("tema", ""))
+                                       or _title_covers_topic(u.get("tema", ""), art["titulo_raw"])
+                                       or _title_covers_topic(p.get("tema", ""), candidates[u["idx"]]["titulo_raw"])),
+                                      None)
+        if same_topic:
+            kept = candidates[same_topic["idx"]]
+            if float(art.get("timestamp") or 0) - float(kept.get("timestamp") or 0) >= 3600:
+                dropped.add(same_topic["idx"])
+                print(f"   [i] {medio}: se cambia por la versión más reciente del mismo tema "
+                      f"({kept['hora']} -> {art['hora']}): {art['titulo_raw'][:80]}")
+                same_topic.update({"idx": p["idx"], "tema": p.get("tema") or same_topic.get("tema", ""),
+                                   "titular_25": p.get("titular_25", ""), "motivo": p.get("motivo", "")})
+            else:
+                dropped.add(p["idx"])
+                print(f"   [i] {medio}: se descarta (mismo tema que «{same_topic.get('tema') or kept['titulo_raw'][:40]}»): "
+                      f"{art['titulo_raw'][:80]}")
             continue
         unique.append(p)
     shortlist = unique
@@ -2358,13 +2476,54 @@ class FlowcatsApp(_BaseAppClass):
         except ImportError:
             self.mf_label.configure(text="No disponible en esta versión.")
             self.btn_mf.configure(state="disabled")
+            self.btn_mf_web.configure(state="disabled")
             return
-        if path:
-            fecha = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d/%m %I:%M %p")
-            self.mf_label.configure(text=f"Sesión guardada ({fecha}). Dura unas 2 semanas.",
+        estado = marfeel_compass.token_status()
+        if estado["connected"]:
+            vence = datetime.fromtimestamp(estado["expires_at"]).strftime("%d/%m")
+            self.mf_label.configure(text=f"Conectado. El acceso vale hasta el {vence} y se renueva solo.",
+                                    text_color=self.C_MUTED)
+        elif path:
+            self.mf_label.configure(text="Sesión guardada; el acceso se renueva en la próxima búsqueda.",
                                     text_color=self.C_MUTED)
         else:
             self.mf_label.configure(text="Sin sesión: el ranking no usa audiencia real.", text_color=self.C_AMBER)
+        self.btn_mf_web.configure(state="normal" if (estado["connected"] or path) else "disabled")
+
+    def marfeel_send_to_web(self):
+        """Envía el acceso de Marfeel a la versión web, para usarla desde cualquier dispositivo."""
+        import marfeel_compass
+        url, key = marfeel_web_link()
+        if not key:
+            dialog = ctk.CTkInputDialog(
+                title="Vincular la versión web",
+                text=("Escribe la clave de vinculación: la misma que pusiste en Render\n"
+                      "como variable MARFEEL_LINK_KEY. Se guarda en este equipo."))
+            key = (dialog.get_input() or "").strip()
+            if not key:
+                return
+            save_env_value("MARFEEL_LINK_KEY", key)
+        self.btn_mf_web.configure(state="disabled", text="Enviando…")
+        self.mf_web_label.configure(text=f"Conectando con {url.split('//')[-1]} (puede tardar si estaba dormida)…",
+                                    text_color=self.C_PAPER)
+
+        def work():
+            try:
+                if not marfeel_compass.load_token():
+                    marfeel_compass.renew_token_with_session()
+                data = marfeel_compass.send_token_to_web(url, key)
+                msg, color = f"Web conectada a Marfeel hasta el {data.get('expires', '?')}.", self.C_SPRING
+            except Exception as exc:
+                msg, color = f"No se pudo: {exc}", self.C_AMBER
+                if "clave" in str(exc).lower():
+                    save_env_value("MARFEEL_LINK_KEY", "")  # la próxima vez vuelve a pedirla
+
+            def done():
+                self.btn_mf_web.configure(state="normal", text="Enviar a la web")
+                self.mf_web_label.configure(text=msg, text_color=color)
+                self._refresh_marfeel_label()
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
 
     def marfeel_login(self):
         """Abre Marfeel para iniciar sesión (sin bloquear la ventana) y guarda la sesión."""
@@ -2375,6 +2534,8 @@ class FlowcatsApp(_BaseAppClass):
         def work():
             try:
                 ok = marfeel_compass.login_interactive()
+                if ok:
+                    _push_marfeel_token_to_web(marfeel_compass)  # si la web ya está vinculada, se actualiza
             except Exception as exc:
                 print(f"[!] Marfeel: no se pudo abrir el inicio de sesión ({exc})")
                 ok = False
@@ -2460,6 +2621,16 @@ class FlowcatsApp(_BaseAppClass):
         self.btn_mf = ctk.CTkButton(mf_row, text="Iniciar sesión", width=96, height=28, corner_radius=6,
                                     font=(self.F_BODY, 11), command=self.marfeel_login)
         self.btn_mf.pack(side="right")
+        web_row = ctk.CTkFrame(side, fg_color="transparent")
+        web_row.pack(fill="x", padx=14, pady=(2, 3))
+        self.mf_web_label = ctk.CTkLabel(web_row, text="Úsalo también desde la web, en cualquier dispositivo.",
+                                         font=(self.F_BODY, 11), text_color=self.C_FAINT,
+                                         anchor="w", justify="left", wraplength=170)
+        self.mf_web_label.pack(side="left", fill="x", expand=True)
+        self.btn_mf_web = ctk.CTkButton(web_row, text="Enviar a la web", width=96, height=28, corner_radius=6,
+                                        font=(self.F_BODY, 11), fg_color="transparent", border_width=1,
+                                        border_color=self.C_BORDER, command=self.marfeel_send_to_web)
+        self.btn_mf_web.pack(side="right")
         self._refresh_marfeel_label()
 
         # Ejecución
