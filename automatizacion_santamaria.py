@@ -802,7 +802,8 @@ def save_env_value(name: str, value: str) -> str:
 def _push_marfeel_token_to_web(marfeel_compass) -> None:
     """Si el token se renovó en esta corrida y la web está vinculada, se le envía sin frenar el proceso."""
     url, key = marfeel_web_link()
-    if not key or not getattr(marfeel_compass, "last_renewed", 0):
+    # Solo desde el PC (donde está la sesión del navegador): en Render el servidor se lo enviaría a sí mismo.
+    if not key or not getattr(marfeel_compass, "last_renewed", 0) or not marfeel_compass.find_session_file():
         return
 
     def work():
