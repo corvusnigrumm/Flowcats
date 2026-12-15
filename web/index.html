@@ -102,6 +102,32 @@ legend,.side h2{font-size:14px;font-weight:700;color:var(--paper);margin-bottom:
 .run:disabled{background:var(--desk-3);color:var(--moon-2);box-shadow:none;cursor:not-allowed}
 .hint{font-size:13px;color:#FF9A92;margin-top:9px}
 
+/* Conectar Marfeel */
+.mf-chip{cursor:pointer;font-family:inherit}
+.mf-chip:hover{border-color:var(--moon-2)}
+.mf-dialog{margin:auto;max-height:calc(100vh - 32px);overflow:auto;max-width:560px;width:calc(100% - 32px);border:1px solid var(--line);border-radius:14px;padding:0;
+  background:var(--desk-2);color:var(--moon);box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.mf-dialog::backdrop{background:rgba(6,12,22,.72)}
+.mf-dialog form{padding:24px 26px 22px}
+.mf-dialog h2{margin:0 0 4px;font-size:22px;font-stretch:115%;color:var(--paper)}
+.mf-dialog .mf-state{margin:0 0 16px;font-size:14px;color:var(--moon-2)}
+.mf-dialog ol{margin:0 0 16px;padding-left:20px;display:grid;gap:9px;font-size:14px}
+.mf-dialog ol b{color:var(--paper)}
+.mf-bookmark{display:inline-block;margin:6px 0 2px;padding:6px 12px;border-radius:8px;border:1px dashed var(--marker);
+  color:var(--marker);text-decoration:none;font-weight:700;cursor:grab}
+.mf-dialog label{display:block;font-size:13px;color:var(--moon-2);margin:12px 0 5px}
+.mf-dialog textarea,.mf-dialog input[type=password]{width:100%;box-sizing:border-box;border-radius:8px;border:1px solid var(--line);
+  background:var(--desk);color:var(--paper);padding:9px 11px;font-family:var(--log);font-size:12px}
+.mf-dialog textarea{height:64px;resize:vertical}
+.mf-remember{display:flex !important;align-items:center;gap:8px;color:var(--moon) !important}
+.mf-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+.mf-actions button{padding:10px 16px;border-radius:9px;border:1px solid var(--line);background:transparent;cursor:pointer;font-weight:700}
+.mf-actions .mf-go{background:var(--marker);color:var(--ink);border-color:var(--marker)}
+.mf-actions .mf-go:disabled{opacity:.6;cursor:wait}
+.mf-msg{min-height:20px;margin:12px 0 0;font-size:13px}
+.mf-msg.err{color:#FF9A92}.mf-msg.ok{color:var(--ok)}
+.mf-note{font-size:12px;color:var(--moon-2);margin:10px 0 0}
+
 .progress{padding:14px;border-radius:10px;background:rgba(0,0,0,.18);border:1px solid var(--line)}
 .progress p{font-size:14px;color:var(--paper)}
 .progress .pct{float:right;font-weight:800;font-stretch:80%;font-size:22px;line-height:1;color:var(--marker);font-variant-numeric:tabular-nums}
@@ -271,7 +297,7 @@ td a{font-weight:700;color:var(--pencil-ink)}
 <header class="top">
   <div class="brand">Flowcats<small>Mesa de edición nocturna, versión 4.1</small></div>
   <div class="engine" id="engine"><i></i><span>Conectando…</span></div>
-  <div class="engine off" id="mfChip" title="El acceso a Marfeel se conecta desde Flowcats.exe en el PC: botón «Enviar a la web»."><i></i><span>Marfeel…</span></div>
+  <button type="button" class="engine off mf-chip" id="mfChip" title="Conectar o revisar el acceso a Marfeel"><i></i><span>Marfeel…</span></button>
   <div class="today" id="today"></div>
 </header>
 <div class="masthead-rule" aria-hidden="true"></div>
@@ -334,6 +360,31 @@ td a{font-weight:700;color:var(--pencil-ink)}
 </div>
 
 <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+<dialog class="mf-dialog" id="mfDialog">
+  <form method="dialog" id="mfForm">
+    <h2>Conectar Marfeel</h2>
+    <p class="mf-state" id="mfState">Sin conectar.</p>
+    <ol>
+      <li>Arrastra este botón a la barra de marcadores de tu navegador (una sola vez):<br>
+        <a class="mf-bookmark" id="mfBookmarklet" href="#">Flowcats · copiar acceso</a></li>
+      <li>Abre <b>hub.marfeel.com/compass</b> e inicia sesión con tu cuenta, en cualquier computador.</li>
+      <li>Con Compass abierto, pulsa el marcador <b>Flowcats · copiar acceso</b>: copia tu código.</li>
+      <li>Vuelve aquí, pega el código y escribe la clave de vinculación.</li>
+    </ol>
+    <label for="mfCode">Código de acceso</label>
+    <textarea id="mfCode" placeholder="FLOWCATS:…" spellcheck="false" autocomplete="off"></textarea>
+    <label for="mfKey">Clave de vinculación (MARFEEL_LINK_KEY de Render)</label>
+    <input type="password" id="mfKey" autocomplete="off">
+    <label class="mf-remember"><input type="checkbox" id="mfRemember" checked> Recordar en este navegador (reconecta solo si el servidor se reinicia)</label>
+    <p class="mf-msg" id="mfMsg"></p>
+    <p class="mf-note">El acceso se renueva solo mientras dure tu sesión de Marfeel (unos 11 días) y luego vale 14 días más. Cuando venza, repite los pasos 2 a 4.</p>
+    <div class="mf-actions">
+      <button type="button" id="mfClose">Cerrar</button>
+      <button type="button" class="mf-go" id="mfConnect">Conectar</button>
+    </div>
+  </form>
+</dialog>
 
 <script>
 'use strict';
@@ -497,7 +548,8 @@ function applyStatus(s){
   const mfDays = Math.max(1, Math.floor(mf.days_left || 0));
   mfChip.querySelector('span').textContent = mf.connected
     ? `Marfeel conectado · vence en ${mfDays} ${mfDays === 1 ? 'día' : 'días'}`
-    : 'Marfeel sin conectar · envíalo desde el .exe';
+    : 'Marfeel sin conectar · conectar';
+  Marfeel.status(mf);
 
   if (s.running && !state.running) setRunning(true);
   if (s.running || state.running){
@@ -632,8 +684,71 @@ const Demo = (() => {
   return { run, status };
 })();
 
+/* ── Conectar Marfeel ── */
+const Marfeel = (() => {
+  const STORE = 'flowcats.marfeel';
+  // Marcador: en hub.marfeel.com lee el código de acceso que guarda la página y lo copia.
+  const BOOKMARKLET = "javascript:(()=>{try{var k=JSON.parse(localStorage.getItem('kcToken')||'null');"
+    + "if(!/marfeel\\.com$/.test(location.hostname)||!k||!k.refreshToken){alert('Flowcats: abre hub.marfeel.com/compass con tu sesi\\u00f3n iniciada y vuelve a pulsar este marcador.');return}"
+    + "var c='FLOWCATS:'+k.refreshToken,ok=function(){alert('Flowcats: c\\u00f3digo copiado. Vuelve a Flowcats y p\\u00e9galo en Conectar Marfeel.')};"
+    + "if(navigator.clipboard){navigator.clipboard.writeText(c).then(ok,function(){prompt('Flowcats: copia este c\\u00f3digo y p\\u00e9galo en Flowcats:',c)})}"
+    + "else{prompt('Flowcats: copia este c\\u00f3digo y p\\u00e9galo en Flowcats:',c)}}catch(e){alert('Flowcats: no se pudo leer la sesi\\u00f3n de Marfeel ('+e+')')}})()";
+  let autoTried = false, last = {};
+  const saved = () => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e){ return null; } };
+  const msg = (t, kind='') => { const m = $('#mfMsg'); m.textContent = t; m.className = 'mf-msg ' + kind; };
+  const fmt = ts => new Date(ts * 1000).toLocaleDateString('es-CO', { day:'numeric', month:'long' });
+
+  async function send(code, key){
+    const r = await fetch('/api/marfeel/token', { method:'POST', headers:{ 'Content-Type':'application/json' },
+      body: JSON.stringify({ code, key }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || `El servidor respondió ${r.status}`);
+    return d;
+  }
+  async function connect(){
+    const code = $('#mfCode').value.trim(), key = $('#mfKey').value.trim();
+    if (!code || !key){ msg('Pega el código y escribe la clave de vinculación.', 'err'); return; }
+    const btn = $('#mfConnect'); btn.disabled = true; msg('Conectando con Marfeel…');
+    try {
+      const d = await send(code, key);
+      if ($('#mfRemember').checked) localStorage.setItem(STORE, JSON.stringify({ code, key }));
+      else localStorage.removeItem(STORE);
+      msg(`Conectado. El acceso vale hasta el ${d.expires} y se renueva solo.`, 'ok');
+      notify('Marfeel conectado'); poll();
+    } catch (e){ msg(e.message, 'err'); }
+    finally { btn.disabled = false; }
+  }
+  function status(mf){
+    last = mf || {};
+    $('#mfState').textContent = last.connected
+      ? `Conectado: el acceso vale hasta el ${fmt(last.expires_at)}` + (last.renews_until ? ` y se renueva solo hasta el ${fmt(last.renews_until)}.` : '.')
+      : 'Sin conectar: el ranking no usa la audiencia real de Marfeel.';
+    // Si el servidor se reinició y perdió el acceso, este navegador lo reconecta con lo que recuerda.
+    const s = saved();
+    if (!last.connected && s && !autoTried && !DEMO){
+      autoTried = true;
+      send(s.code, s.key).then(() => { notify('Marfeel reconectado'); poll(); })
+        .catch(() => localStorage.removeItem(STORE));
+    }
+  }
+  function open(){
+    const s = saved();
+    if (s){ $('#mfKey').value = s.key; }
+    msg(''); $('#mfDialog').showModal();
+  }
+  function init(){
+    $('#mfBookmarklet').setAttribute('href', BOOKMARKLET);
+    $('#mfBookmarklet').addEventListener('click', e => { e.preventDefault(); msg('Arrástralo a la barra de marcadores; se usa en la página de Marfeel.', ''); });
+    $('#mfChip').addEventListener('click', open);
+    $('#mfClose').addEventListener('click', () => $('#mfDialog').close());
+    $('#mfConnect').addEventListener('click', connect);
+  }
+  return { init, status };
+})();
+
 /* ── Arranque ── */
 (function init(){
+  Marfeel.init();
   const now = new Date();
   $('#today').textContent = now.toLocaleDateString('es-CO', { weekday:'long', day:'numeric', month:'long', year:'numeric' });
   ['#optTemas', '#optFlow', '#srcET', '#srcPF'].forEach(s => $(s).addEventListener('change', syncRunButton));

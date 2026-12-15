@@ -277,31 +277,41 @@ def api_get_status():
 
 
 class MarfeelLinkRequest(BaseModel):
-    token: str
     key: str
+    code: str = ""      # código copiado con el marcador desde hub.marfeel.com (cualquier computador)
+    refresh: str = ""   # código de acceso enviado por el .exe
+    token: str = ""     # token de Compass de 2 semanas enviado por el .exe
 
 
 @app.post("/api/marfeel/token")
 def api_marfeel_link(req: MarfeelLinkRequest):
-    """Recibe desde el .exe el acceso de Marfeel Compass (token de 2 semanas). Protegido con la clave
-    MARFEEL_LINK_KEY configurada en Render: sin ella nadie puede cambiar el acceso de la web."""
+    """Conecta la web con Marfeel Compass: con el código de acceso (desde cualquier navegador con sesión
+    en Marfeel o desde el .exe) la web obtiene y renueva sola su acceso de 2 semanas. Protegido con la
+    clave MARFEEL_LINK_KEY de Render: sin ella nadie puede cambiar el acceso de la web."""
     expected = os.environ.get("MARFEEL_LINK_KEY", "").strip()
     if not expected:
         raise HTTPException(status_code=503, detail="la web no tiene configurada la variable MARFEEL_LINK_KEY en Render")
     if not hmac.compare_digest(req.key.strip().encode(), expected.encode()):
         raise HTTPException(status_code=403, detail="la clave de vinculación no coincide con MARFEEL_LINK_KEY")
-    token = req.token.strip()
     try:
-        marfeel_compass.check_token(token)
-        exp = marfeel_compass.save_token(token)
+        refresh = marfeel_compass.parse_access_code(req.code or req.refresh) if (req.code or req.refresh) else None
+        if refresh:
+            token = marfeel_compass.renew_token_with_refresh(refresh, log=lambda *_: None)
+        elif req.token.strip():
+            token = req.token.strip()
+            marfeel_compass.check_token(token)
+            marfeel_compass.save_token(token)
+        else:
+            raise marfeel_compass.CompassError("falta el código de acceso de Marfeel")
     except marfeel_compass.CompassError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"no se pudo comprobar el acceso con Marfeel ({type(exc).__name__})")
-    vence = time.strftime("%d/%m", time.localtime(exp))
+    estado = marfeel_compass.token_status()
+    vence = time.strftime("%d/%m", time.localtime(estado["expires_at"]))
     with state_lock:
-        execution_state["logs"].append(f"[✓] Marfeel conectado desde el PC; el acceso vale hasta el {vence}.")
-    return {"ok": True, "expires": vence, "days_left": round((exp - time.time()) / 86400, 1)}
+        execution_state["logs"].append(f"[✓] Marfeel conectado; el acceso vale hasta el {vence} y se renueva solo.")
+    return {"ok": True, "expires": vence, "days_left": estado["days_left"], "renews_until": estado["renews_until"]}
 
 
 @app.get("/api/download/{filename:path}")

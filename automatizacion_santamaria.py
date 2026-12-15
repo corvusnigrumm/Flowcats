@@ -769,7 +769,7 @@ def _plain_text(text: str, limit: int) -> str:
     return clean[:limit]
 
 
-MARFEEL_WEB_URL_DEFAULT = "https://flowcats-web.onrender.com"
+MARFEEL_WEB_URL_DEFAULT = "https://flowcats.onrender.com"
 
 
 def marfeel_web_link() -> tuple[str, str]:
@@ -2510,7 +2510,7 @@ class FlowcatsApp(_BaseAppClass):
         def work():
             try:
                 if not marfeel_compass.load_token():
-                    marfeel_compass.renew_token_with_session()
+                    marfeel_compass.renew_token()
                 data = marfeel_compass.send_token_to_web(url, key)
                 msg, color = f"Web conectada a Marfeel hasta el {data.get('expires', '?')}.", self.C_SPRING
             except Exception as exc:
