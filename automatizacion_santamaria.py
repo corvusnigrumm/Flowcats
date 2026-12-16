@@ -27,6 +27,7 @@ import io
 import re
 import os
 import json
+import threading
 import time
 import urllib.parse
 import unicodedata
@@ -662,7 +663,7 @@ MAX_FETCH_WORKERS = 6
 # ─────────────────────────────────────────────
 # A diferencia de Flowcards (una nota por sección), Temas del Día reúne TODAS
 # las notas publicadas hoy en el medio, las compara entre sí y decide cuál va
-# de primera, de segunda... hasta la octava, dejando el motivo de cada puesto.
+# de primera, de segunda... hasta la octava, con los datos de Marfeel de cada puesto.
 
 TEMAS_TOTAL = 8              # Siempre se entregan 8 temas por medio
 TEMAS_SHORTLIST = 14         # Mínimo de candidatas: si hoy hay menos, se completa con días anteriores
@@ -731,6 +732,60 @@ def _similar_titles(a: str, b: str) -> bool:
     if len(ta) < 3 or len(tb) < 3:
         return False
     return len(ta & tb) / min(len(ta), len(tb)) >= 0.6
+
+
+class SeenNotes:
+    """Notas ya usadas (historial), descartadas o reservadas por una sección de Flowcards.
+    Compara por clave de nota (id numérico de la URL, sin esquema, www, parámetros ni barra final) y por
+    titular parecido, así la misma nota con otra URL o en otra sección no entra dos veces. Es seguro entre
+    hilos: El Tiempo busca sus secciones en paralelo y cada una RESERVA su nota antes de inspeccionarla."""
+
+    def __init__(self, urls=()):
+        self._lock = threading.Lock()
+        self.urls: set = set()      # se guardan en historial_urls.json
+        self._keys: set = set()
+        self._titles: dict = {}     # clave -> titular de las notas reservadas en esta corrida
+        for u in urls:
+            self.urls.add(u)
+            self._keys.add(_story_key(u))
+
+    def __contains__(self, url: str) -> bool:
+        with self._lock:
+            return _story_key(url) in self._keys
+
+    def mark(self, url: str) -> None:
+        """Descartada (opinión, video, exclusiva...): no se vuelve a considerar."""
+        with self._lock:
+            self.urls.add(url)
+            self._keys.add(_story_key(url))
+
+    def claim(self, url: str, title: str) -> str | None:
+        """Reserva la nota para una sección. Devuelve None si quedó reservada, o el motivo si no."""
+        key, norm = _story_key(url), _norm_title(title)
+        with self._lock:
+            if key in self._keys:
+                return "misma nota"
+            for other in self._titles.values():
+                if norm and (norm == _norm_title(other) or _similar_titles(title, other)):
+                    return f"mismo hecho que «{other[:50]}»"
+            self.urls.add(url)
+            self._keys.add(key)
+            self._titles[key] = title
+            return None
+
+    def reject(self, url: str) -> None:
+        """La nota reservada no sirvió (p. ej. exclusiva): sigue descartada, pero su titular deja de
+        bloquear otras notas."""
+        with self._lock:
+            self._titles.pop(_story_key(url), None)
+
+    def release(self, url: str) -> None:
+        """Libera una nota reservada que al final no se usó (candidatas perdedoras de Portafolio)."""
+        key = _story_key(url)
+        with self._lock:
+            self._keys.discard(key)
+            self._titles.pop(key, None)
+            self.urls.discard(url)
 
 
 def _same_topic(a: str, b: str) -> bool:
@@ -1040,7 +1095,7 @@ def _groq_json(system: str, prompt: str, max_tokens: int) -> tuple[dict | None, 
 
 def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int,
                          con_audiencia: bool = False) -> tuple[list[dict], str, str] | None:
-    """Pide a la IA comparar todas las notas y ordenarlas del puesto 1 al `wanted`, con motivo por puesto."""
+    """Pide a la IA comparar todas las notas y ordenarlas del puesto 1 al `wanted`."""
     if not get_groq_api_key():
         return None
     now = datetime.now(COLOMBIA_TZ)
@@ -1077,8 +1132,7 @@ def rank_temas_with_groq(candidates: list[dict], medio: str, wanted: int,
         "\n   Cada nota trae datos REALES de Marfeel (lectores en este momento y vistas de hoy): úsalos como la "
         "prueba principal de este criterio. Pesan más los lectores EN ESTE MOMENTO: las vistas de hoy se acumulan "
         "desde la madrugada y favorecen a las notas de la mañana aunque ya estén superadas. Una nota muy leída "
-        "debe subir, pero no supera a otra de mucho más impacto solo por tráfico. Cuando las cifras de Marfeel "
-        "pesen en un puesto, cítalas en el motivo."
+        "debe subir, pero no supera a otra de mucho más impacto solo por tráfico."
     ) if con_audiencia else ""
 
     prompt = f"""Eres el editor jefe de portada de {medio} ({perfil}).
@@ -1101,17 +1155,16 @@ Después del puesto {wanted} agrega {reserva} puestos SUPLENTES (del {wanted + 1
 
 Para CADA puesto entrega:
 - "tema": el asunto de fondo en 2 a 4 palabras (ej.: "reforma tributaria", "arresto ministra de Minas", "precio del dólar"). Dos puestos nunca pueden tener el mismo tema.
-- "motivo": una o dos frases que COMPAREN con los puestos vecinos. Del puesto 2 en adelante di por qué queda por debajo de la anterior y por encima de la siguiente, nombrando esos temas (ej.: "Va detrás de la reforma pensional porque afecta a menos personas, pero por encima del clásico porque mueve el bolsillo de todos"). En el puesto 1 di por qué ninguna otra la supera. Nada genérico ni que sirva para cualquier nota.
 - "titular_25": titular de portada de 15 a 24 caracteres (nunca más de 25), con sujeto y verbo o frase con sentido, sin terminar en preposición.
 - "puntaje": peso editorial de 0 a 100; nunca sube al bajar de puesto.
 
 Responde SOLO con JSON:
 {{"criterio_general": "dos frases sobre qué marca la agenda de hoy",
- "ranking": [{{"puesto": 1, "id": 12, "tema": "...", "puntaje": 95, "titular_25": "...", "motivo": "..."}}]}}
+ "ranking": [{{"puesto": 1, "id": 12, "tema": "...", "puntaje": 95, "titular_25": "..."}}]}}
 Exactamente {total} elementos en "ranking" ({wanted} puestos + {reserva} suplentes), con ids y temas distintos tomados de la lista."""
 
-    system = ("Eres un editor jefe de portada con criterio periodístico riguroso. Comparas notas entre sí, "
-              "justificas cada puesto con argumentos concretos y respondes únicamente en JSON.")
+    system = ("Eres un editor jefe de portada con criterio periodístico riguroso. Comparas notas entre sí "
+              "y respondes únicamente en JSON.")
     data, model = _groq_json(system, prompt, 4500)
     if not data or not isinstance(data.get("ranking"), list):
         print(f"   [!] La IA no devolvió un ranking válido para {medio}; se usa el ranking heurístico.")
@@ -1129,7 +1182,6 @@ Exactamente {total} elementos en "ranking" ({wanted} puestos + {reserva} suplent
             "puntaje": max(0, min(100, _to_int(entry.get("puntaje"), 0))),
             "tema": _plain_text(entry.get("tema", ""), 60),
             "titular_25": str(entry.get("titular_25", "") or "").strip(),
-            "motivo": _plain_text(entry.get("motivo", ""), 600),
         })
     if not picked:
         print(f"   [!] El ranking de la IA para {medio} no traía ids válidos; se usa el heurístico.")
@@ -1157,8 +1209,7 @@ def _is_repeat(art: dict, chosen: list[dict]) -> bool:
 def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | None = None,
                          taken: list[dict] | None = None) -> list[dict]:
     """Ranking sin IA: puntaje editorial + presencia en varias secciones, con variedad de secciones
-    y sin repetir el mismo hecho (ni entre sí ni con `taken`, las ya elegidas por la IA).
-    Cada puesto explica su puntaje frente al anterior."""
+    y sin repetir el mismo hecho (ni entre sí ni con `taken`, las ya elegidas por la IA)."""
     exclude = exclude or set()
     taken = taken or []
     # Bono de audiencia real (Marfeel): hasta +20 para la más vista entre las candidatas.
@@ -1170,13 +1221,13 @@ def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | Non
         seo = analyze_seo_potential(art)
         bono = round(20 * (1 - vistas.index(art["mf"]["pageviews"]) / len(vistas))) if art.get("mf") else 0
         score = seo["seo_score"] + bono + 5 * (len(art["secciones"]) - 1) - (0 if art["es_de_hoy"] else 15)
-        scored.append((max(0, min(100, score)), art["timestamp"], i, seo["seo_reason"]))
+        scored.append((max(0, min(100, score)), art["timestamp"], i))
     scored.sort(reverse=True)
 
     picked, per_section = [], {}
     # Primera pasada con variedad estricta; la segunda la relaja para completar siempre el número pedido.
     for strict in (True, False):
-        for score, _, i, reason in scored:
+        for score, _, i in scored:
             if len(picked) >= wanted:
                 break
             if any(p["idx"] == i for p in picked):
@@ -1188,25 +1239,41 @@ def rank_temas_heuristic(candidates: list[dict], wanted: int, exclude: set | Non
             if strict and per_section.get(art["categoria"], 0) >= TEMAS_MAX_PER_SECTION:
                 continue
             per_section[art["categoria"]] = per_section.get(art["categoria"], 0) + 1
-            picked.append({"idx": i, "puntaje": score, "reason": reason, "titular_25": ""})
+            picked.append({"idx": i, "puntaje": score, "titular_25": ""})
 
     picked.sort(key=lambda p: -p["puntaje"])
-    for pos, p in enumerate(picked, 1):
-        art = candidates[p["idx"]]
-        if pos == 1:
-            comparacion = "la nota con más peso editorial del día"
-        else:
-            comparacion = f"queda detrás del puesto {pos - 1} ({picked[pos - 2]['puntaje']} pts)"
-        extras = []
-        if len(art["secciones"]) > 1:
-            extras.append(f"aparece en {len(art['secciones'])} secciones ({', '.join(art['secciones'])})")
-        if not art["es_de_hoy"]:
-            extras.append("es de un día anterior y entra para completar los 8")
-        if art.get("mf"):
-            extras.append(_audience_text(art))
-        detalle = f"; {'; '.join(extras)}" if extras else ""
-        p["motivo"] = f"{p['puntaje']}/100, {comparacion}: {p['reason']}{detalle}."
     return picked
+
+
+def _pageviews_rank(audiencia: dict | None, candidates: list[dict]) -> dict:
+    """{clave_de_nota: puesto} por vistas de hoy en Marfeel entre las notas del mismo medio."""
+    if not audiencia or not candidates:
+        return {}
+    host = urllib.parse.urlsplit(candidates[0]["art_url"]).netloc.lower().replace("www.", "")
+    del_medio = [a for a in audiencia.values()
+                 if urllib.parse.urlsplit(a["url"]).netloc.lower().replace("www.", "") == host
+                 and _STORY_ID_RE.search(urllib.parse.urlsplit(a["url"]).path.rstrip("/"))]
+    del_medio.sort(key=lambda a: -a["pageviews"])
+    return {_story_key(a["url"]): i for i, a in enumerate(del_medio, 1)}
+
+
+def marfeel_reason(art: dict, vistas_rank: dict, medio: str, con_marfeel: bool) -> str:
+    """Texto de "POR QUÉ VA EN ESE PUESTO": los datos reales de Marfeel de la nota o, si no los tiene,
+    que es una nota reciente."""
+    mf = art.get("mf")
+    if mf:
+        partes = [f"{_miles(mf['users_now'])} lectores ahora", f"{_miles(mf['pageviews'])} vistas hoy"]
+        puesto = vistas_rank.get(_story_key(art.get("art_url") or art.get("url_original", "")))
+        if puesto:
+            partes.append(f"n.º {puesto} en vistas de hoy en {medio}")
+        busqueda = (mf.get("mediums_pct") or {}).get("search")
+        if busqueda:
+            partes.append(f"{busqueda}% llega desde buscadores")
+        return "Marfeel: " + " · ".join(partes) + "."
+    hora = f" (publicada a las {art['hora']})" if art.get("hora") else ""
+    if con_marfeel:
+        return f"Nota reciente{hora}; todavía sin datos en Marfeel."
+    return f"Nota reciente{hora}; Marfeel no estaba conectado en esta búsqueda."
 
 
 def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None) -> dict:
@@ -1255,7 +1322,7 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
                 print(f"   [i] {medio}: se cambia por la versión más reciente del mismo tema "
                       f"({kept['hora']} -> {art['hora']}): {art['titulo_raw'][:80]}")
                 same_topic.update({"idx": p["idx"], "tema": p.get("tema") or same_topic.get("tema", ""),
-                                   "titular_25": p.get("titular_25", ""), "motivo": p.get("motivo", "")})
+                                   "titular_25": p.get("titular_25", "")})
             else:
                 dropped.add(p["idx"])
                 print(f"   [i] {medio}: se descarta (mismo tema que «{same_topic.get('tema') or kept['titulo_raw'][:40]}»): "
@@ -1267,9 +1334,6 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
         relleno = rank_temas_heuristic(candidates, wanted - len(shortlist),
                                        exclude={p["idx"] for p in shortlist} | dropped,
                                        taken=[candidates[p["idx"]] for p in shortlist])
-        if shortlist:
-            for r in relleno:
-                r["motivo"] = "Completa el ranking (la IA no la ubicó): " + r["motivo"]
         shortlist += relleno
     if con_datos:
         fuente += " + audiencia Marfeel"
@@ -1282,6 +1346,7 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
     final = [(p, dict(candidates[p["idx"]])) for p in shortlist[:TEMAS_TOTAL]]
 
     used_titles = set()
+    vistas_rank = _pageviews_rank(audiencia, candidates)
     for pos, (p, art) in enumerate(final, 1):
         titular = shorten_to_25_chars(p["titular_25"]) if p.get("titular_25") else ""
         if not titular or len(titular.split()) < 2 or titular.lower() in used_titles:
@@ -1292,7 +1357,7 @@ def select_temas_del_dia(medio: str, on_step=None, audiencia: dict | None = None
         art.update({
             "ranking": pos,
             "titulo_temas_25": titular,
-            "motivo_ranking": p.get("motivo") or "—",
+            "motivo_ranking": marfeel_reason(art, vistas_rank, medio, bool(audiencia)),
             "seo_score": p.get("puntaje") or 0,
             "analysis_source": fuente,
             "mf_users": (art.get("mf") or {}).get("users_now"),
@@ -1779,10 +1844,11 @@ def _noise_reason(item_data: dict) -> str | None:
     return None
 
 
-def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, check_paywall: bool = False,
+def fetch_top_article(feed_url: str, label: str, url_base: str, seen: SeenNotes, check_paywall: bool = False,
                       audiencia: dict | None = None) -> dict | None:
     """Extrae el primer articulo valido de un feed RSS (el mas reciente; con Marfeel, la nota fresca
-    que más lectores está atrayendo). Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
+    que más lectores está atrayendo) que no esté usado ni reservado por otra sección.
+    Si check_paywall=True, verifica que no sea exclusivo para suscriptores."""
     print(f"\n>> [{label}] Buscando en {feed_url}")
     parsed_items, error = _parse_feed_items(feed_url)
     if error:
@@ -1793,14 +1859,21 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
     for item_data in parsed_items:
         art_url = item_data["art_url"]
 
-        if art_url in seen_urls:
+        if art_url in seen:
             continue
 
         # Bug 6 fix: filtrar opinión, videos y podcasts en AMBOS medios
         noise = _noise_reason(item_data)
         if noise:
-            seen_urls.add(art_url)
+            seen.mark(art_url)
             print(f"   [!] Omitido ({noise}): {item_data['titulo_raw'][:60]}")
+            continue
+
+        # Reservar la nota ANTES de inspeccionarla: otra sección que la tenga en su feed (o una nota del
+        # mismo hecho con otra URL) pasa a su siguiente candidata en vez de repetirla.
+        motivo = seen.claim(art_url, item_data["titulo_raw"])
+        if motivo:
+            print(f"   [i] Se salta ({motivo}): {item_data['titulo_raw'][:60]}")
             continue
 
         # Inspeccionar artículo para paywall y para extraer fecha exacta de publicación original
@@ -1808,7 +1881,7 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
         if check_paywall and is_sub:
             file_name_part = str(art_url.split('/')[-1])
             print(f"   [!] Omitido (Solo para suscriptores): {file_name_part[:60]}")
-            seen_urls.add(art_url)
+            seen.reject(art_url)
             continue
 
         if pub_exact:
@@ -1817,8 +1890,6 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
             item_data["hora"] = h_exact
             item_data["timestamp"] = ts_exact
 
-        seen_urls.add(art_url)
-        
         # Mapeo por defecto o nombre del label
         categoria = label
         if label == "Opinion":
@@ -1856,6 +1927,8 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
         if mf:
             article_data["mf_users"] = mf["users_now"]
             article_data["mf_pageviews"] = mf["pageviews"]
+        # Por qué se eligió: datos de Marfeel o, si no los hay, que es la nota más reciente (web y .exe).
+        article_data["motivo_ranking"] = _flowcard_choice_label(article_data)[0]
         extra = f" | Marfeel: {mf['users_now']} lectores ahora, {mf['pageviews']} vistas hoy" if mf else ""
         print(f"   OK -> \"{titulo_3}\" | {item_data['fecha']} {item_data['hora']}{extra}")
         return article_data
@@ -1864,37 +1937,39 @@ def fetch_top_article(feed_url: str, label: str, url_base: str, seen_urls: set, 
     return None
 
 
-def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen_urls: set, check_paywall: bool = False,
+def _flowcard_is_repeat(art: dict, chosen: list[dict]) -> bool:
+    """Última verificación antes del Excel: misma nota (por clave) o mismo hecho que una ya elegida."""
+    key, title = _story_key(art["url_original"]), art["titulo_raw"]
+    for other in chosen:
+        if key == _story_key(other["url_original"]) or _norm_title(title) == _norm_title(other["titulo_raw"]) \
+                or _similar_titles(title, other["titulo_raw"]):
+            print(f"   [!] Omitido (repetida con «{other['titulo_raw'][:50]}»): {title[:60]}")
+            return True
+    return False
+
+
+def fetch_top_from_group(feed_urls: list, label: str, url_base: str, seen: SeenNotes, check_paywall: bool = False,
                          audiencia: dict | None = None) -> dict | None:
     """Busca en multiples feeds RSS y devuelve el articulo mas reciente no repetido.
-    Usado para las categorias agrupadas de Portafolio.
-    
-    NOTA: Para evitar que los candidatos descartados bloqueen futuros grupos,
-    se usa un conjunto temporal y solo el ganador se agrega al seen_urls global."""
+    Usado para las categorias agrupadas de Portafolio. Cada feed reserva su candidata (así dos feeds
+    del grupo no proponen la misma nota) y al final se liberan las que no ganaron, para que otros
+    grupos puedan usarlas."""
     candidates = []
-    candidate_urls = []  # URLs de los candidatos para revertir los no-ganadores
-    
     for feed_url in feed_urls:
-        # Usamos seen_urls normal: ya cubre URLs ya confirmadas en grupos anteriores
-        art = fetch_top_article(feed_url, label, url_base, seen_urls, check_paywall=check_paywall,
+        art = fetch_top_article(feed_url, label, url_base, seen, check_paywall=check_paywall,
                                 audiencia=audiencia)
         if art:
             candidates.append(art)
-            candidate_urls.append(art["url_original"])
-    
+
     if not candidates:
         return None
-    
+
     # Ordenar por fecha+hora descendente y devolver el mas reciente
     candidates.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
     candidates = _order_by_momentum(candidates, audiencia, url_field="url_original")
     winner = candidates[0]
-    
-    # Revertir del seen_urls los candidatos que NO ganaron,
-    # para que otros grupos puedan considerar esos artículos si los necesitan.
     for art in candidates[1:]:
-        seen_urls.discard(art["url_original"])
-    
+        seen.release(art["url_original"])
     return winner
 
 
@@ -2163,13 +2238,15 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     if not os.path.exists(history_file) and os.path.exists(os.path.join(work_dir, "historial_urls.json")):
         history_file = os.path.join(work_dir, "historial_urls.json")
 
-    global_seen_urls = set()
+    history_urls = []
     if os.path.exists(history_file):
         try:
             with open(history_file, "r", encoding="utf-8") as f:
-                global_seen_urls = set(json.load(f))
+                history_urls = json.load(f)
         except Exception:
             pass
+    # Un solo registro para toda la corrida: historial de Flowcards anteriores + lo que se elija ahora.
+    seen = SeenNotes(history_urls)
 
     # Marfeel: una sola lectura de Compass para Flowcards y Temas del Día.
     audiencia = load_compass_audience() if (run_flowcards or temas_media) else {}
@@ -2184,13 +2261,11 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
             url_base = config["url_base"]
             is_eltiempo = ("eltiempo" in url_base)
 
-            seen_urls_et = set(global_seen_urls)
-            seen_titles_et = set()
             cat_order = list(config["feeds"].items())
             cat_results = {}
             with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as pool:
                 future_map = {
-                    pool.submit(fetch_top_article, url, cat_label, url_base, seen_urls_et, check_paywall=is_eltiempo,
+                    pool.submit(fetch_top_article, url, cat_label, url_base, seen, check_paywall=is_eltiempo,
                                 audiencia=audiencia): cat_label
                     for cat_label, url in cat_order
                 }
@@ -2206,14 +2281,8 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
                     print(f"\nEspere un momento, buscando noticias para {site_name} - {cat_label} ({pct}%)")
             for cat_label, _ in cat_order:
                 art = cat_results.get(cat_label)
-                if art:
-                    title_key = art["titulo_raw"].strip().lower()
-                    if title_key not in seen_titles_et:
-                        seen_titles_et.add(title_key)
-                        articles.append(art)
-                    else:
-                        print(f"   [!] Omitido (duplicado): {art['titulo_raw'][:60]}")
-            global_seen_urls.update(seen_urls_et)
+                if art and not _flowcard_is_repeat(art, articles):
+                    articles.append(art)
 
             if articles:
                 if run_flowcards:
@@ -2229,23 +2298,15 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
         p_out_path = os.path.join(dist_dir, str(p_config["output_file"]))
         p_url_base = str(p_config["url_base"])
 
-        p_seen_urls = set(global_seen_urls)
-        p_seen_titles = set()
         feeds_grouped_dict: dict = p_config.get("feeds_grouped", {})
         for group_label, feed_list in feeds_grouped_dict.items():
             pct = int((current_task / total_tasks) * 100)
             print(f"\nEspere un momento, buscando noticias para Portafolio - {group_label} ({pct}%)")
-            art = fetch_top_from_group(feed_list, group_label, p_url_base, p_seen_urls, check_paywall=False,
+            art = fetch_top_from_group(feed_list, group_label, p_url_base, seen, check_paywall=False,
                                        audiencia=audiencia)
             current_task += 1
-            if art:
-                title_key = art["titulo_raw"].strip().lower()
-                if title_key not in p_seen_titles:
-                    p_seen_titles.add(title_key)
-                    p_articles.append(art)
-                else:
-                    print(f"   [!] Omitido (duplicado Portafolio): {art['titulo_raw'][:60]}")
-        global_seen_urls.update(p_seen_urls)
+            if art and not _flowcard_is_repeat(art, p_articles):
+                p_articles.append(art)
 
         if p_articles:
             if run_flowcards:
@@ -2258,7 +2319,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     if run_flowcards:
         try:
             with open(history_file, "w", encoding="utf-8") as f:
-                json.dump(list(global_seen_urls), f, indent=4)
+                json.dump(sorted(seen.urls), f, indent=4)
         except Exception as e:
             print(f"\n[!] No se pudo guardar el historial: {e}")
 
@@ -2813,7 +2874,7 @@ class FlowcatsApp(_BaseAppClass):
         self.temas_switch.configure(state="disabled")
         self._empty(self.temas_list, "Aún no hay ranking en esta sesión",
                     f"Al terminar verás aquí los {TEMAS_TOTAL} Temas del Día de cada medio, del más importante "
-                    "al menos importante, con el motivo de cada puesto.\nEl último Excel generado se abre desde "
+                    "al menos importante, con los datos de Marfeel de cada puesto.\nEl último Excel generado se abre desde "
                     "«Archivos generados».")
         self._empty(self.fc_list, "Aún no hay Flowcards en esta sesión",
                     "Al terminar verás aquí la nota elegida para cada sección.")
@@ -2919,8 +2980,12 @@ class FlowcatsApp(_BaseAppClass):
                 sub = ctk.CTkLabel(card, text=f"{art.get('titulo_raw', '')} · {art.get('hora', '')}",
                                    font=(self.F_BODY, 11), text_color=self.C_FAINT, anchor="w",
                                    justify="left", wraplength=width)
-                sub.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=(0, 8))
-                self.wrap_labels.append(sub)
+                sub.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=(0, 2))
+                why = ctk.CTkLabel(card, text=art.get("motivo_ranking") or "", font=(self.F_BODY, 11),
+                                   text_color="#86EFAC" if art.get("eleccion") == "marfeel" else self.C_MUTED,
+                                   anchor="w", justify="left", wraplength=width)
+                why.grid(row=2, column=1, sticky="ew", padx=(0, 12), pady=(0, 8))
+                self.wrap_labels += [sub, why]
                 row += 1
 
     # ───────────────────────── estado ─────────────────────────
