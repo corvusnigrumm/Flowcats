@@ -34,7 +34,11 @@ from automatizacion_santamaria import (
     run_scraper_selected,
     get_groq_api_key,
     GROQ_MODEL,
-    export_temas_del_dia
+    export_temas_del_dia,
+    recent_history,
+    read_history_file,
+    merge_history_file,
+    history_file_path,
 )
 import marfeel_compass
 
@@ -122,6 +126,13 @@ class LogRedirector:
 class RunRequest(BaseModel):
     selected_sources: List[str] = ["El Tiempo", "Portafolio"]
     process_type: str = "both"  # "flowcards", "temas_del_dia", "both"
+    # Notas ya usadas en Flowcards que recuerda el navegador: el disco de Render se borra al reiniciar.
+    history: List[str] = []
+
+
+def _clean_history(urls) -> List[str]:
+    return [u for u in (urls or []) if isinstance(u, str) and u.startswith("https://")
+            and any(h in u for h in ("eltiempo.com/", "portafolio.co/")) and len(u) < 600][:20000]
 
 
 def format_article_topic(art: dict, source_name: str) -> dict:
@@ -163,7 +174,7 @@ def _empty_topics() -> dict:
     return {"El Tiempo": [], "Portafolio": [], "flowcards": [], "criterio": {}}
 
 
-def background_scraper_task(selected_sources: List[str], process_type: str):
+def background_scraper_task(selected_sources: List[str], process_type: str, history: Optional[List[str]] = None):
     global execution_state
     original_stdout = sys.stdout
     original_stderr = sys.stderr  # BUG FIX: capturar stderr antes de redirigir
@@ -190,7 +201,7 @@ def background_scraper_task(selected_sources: List[str], process_type: str):
     sys.stdout = redirector
     sys.stderr = redirector
     try:
-        results = run_scraper_selected(selected_sources, process_type=process_type)
+        results = run_scraper_selected(selected_sources, process_type=process_type, extra_history=history)
         topics = _empty_topics()
 
         if isinstance(results, dict):
@@ -252,7 +263,8 @@ def api_run_scraper(req: RunRequest, background_tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="Ya hay un proceso de extracción en ejecución.")
         execution_state["running"] = True
 
-    background_tasks.add_task(background_scraper_task, req.selected_sources, req.process_type)
+    background_tasks.add_task(background_scraper_task, req.selected_sources, req.process_type,
+                              _clean_history(req.history))
     return {
         "message": "Proceso iniciado en segundo plano",
         "sources": req.selected_sources,
@@ -274,6 +286,30 @@ def api_get_status():
             "files": execution_state["files_generated"],
             "topics": execution_state["topics"]
         }
+
+
+@app.get("/api/history")
+def api_get_history():
+    """Notas que ya salieron en Flowcards (las más recientes de cada medio). El navegador las guarda y
+    el .exe las lee antes de buscar, para que ninguna nota se repita entre la web y el PC."""
+    return {"urls": recent_history(read_history_file(history_file_path()))}
+
+
+class HistoryRequest(BaseModel):
+    key: str
+    urls: List[str] = []
+
+
+@app.post("/api/history")
+def api_post_history(req: HistoryRequest):
+    """El .exe envía las notas que usó (protegido con MARFEEL_LINK_KEY, la misma clave de vinculación)."""
+    expected = os.environ.get("MARFEEL_LINK_KEY", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="la web no tiene configurada la variable MARFEEL_LINK_KEY en Render")
+    if not hmac.compare_digest(req.key.strip().encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="la clave de vinculación no coincide con MARFEEL_LINK_KEY")
+    total = merge_history_file(history_file_path(), _clean_history(req.urls))
+    return {"ok": True, "total": len(total)}
 
 
 class MarfeelLinkRequest(BaseModel):

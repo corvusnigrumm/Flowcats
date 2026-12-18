@@ -574,6 +574,7 @@ function applyStatus(s){
 
   if (!s.running && state.running){
     setRunning(false);
+    History.refresh();
     state.files = s.files || [];
     renderFiles();
     const failed = /^Error/i.test(s.status || '');
@@ -585,6 +586,31 @@ function applyStatus(s){
     state.files = s.files; renderFiles();
   }
 }
+/* Notas ya usadas en Flowcards: el servidor (Render) borra su disco al reiniciarse, así que el
+   navegador las recuerda y las envía en cada corrida para que ninguna nota se repita. */
+const History = (() => {
+  const KEY = 'flowcats_historial';
+  const load = () => { try { const v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e){ return []; } };
+  const refresh = async () => {
+    if (DEMO) return;
+    try {
+      const r = await fetch('/api/history', { cache:'no-store' });
+      if (!r.ok) return;
+      const urls = (await r.json()).urls || [];
+      if (!urls.length) return;
+      // Unir con lo que ya recordaba el navegador y quedarse con las 3000 más recientes de cada medio.
+      const byHost = {};
+      new Set([...load(), ...urls]).forEach(u => {
+        const m = /^https:\/\/(?:www\.)?([^/]+)\/.*-(\d{5,})(?:\.html?)?\/?$/.exec(u);
+        if (m) (byHost[m[1]] = byHost[m[1]] || []).push([+m[2], u]);
+      });
+      const keep = Object.values(byHost).flatMap(l => l.sort((a, b) => b[0] - a[0]).slice(0, 3000).map(x => x[1]));
+      localStorage.setItem(KEY, JSON.stringify(keep));
+    } catch (e){ /* sin almacenamiento: el servidor conserva lo suyo mientras no se reinicie */ }
+  };
+  return { load, refresh };
+})();
+
 async function fetchStatus(){
   if (DEMO) return Demo.status();
   const r = await fetch('/api/status', { cache:'no-store' });
@@ -601,7 +627,7 @@ async function poll(){
 async function run(){
   const s = selection();
   if (!s.sources.length || !(s.temas || s.flow) || state.running) return;
-  const payload = { selected_sources:s.sources, process_type:s.process };
+  const payload = { selected_sources:s.sources, process_type:s.process, history:History.load() };
   try {
     if (DEMO) Demo.run(payload);
     else {
@@ -761,7 +787,7 @@ const Marfeel = (() => {
   $('#fileList').addEventListener('click', e => { const b = e.target.closest('button[data-file]'); if (b) download(b.dataset.file, b); });
   $('#downloadAll').addEventListener('click', async e => { for (const f of state.files) await download(f, e.currentTarget); });
   $('#copyLog').addEventListener('click', () => navigator.clipboard.writeText($('#logText').textContent).then(() => notify('Registro copiado')));
-  syncRunButton(); renderFiles(); renderBoard(); poll();
+  syncRunButton(); renderFiles(); renderBoard(); poll(); History.refresh();
 })();
 </script>
 </body>

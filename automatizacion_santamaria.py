@@ -716,6 +716,40 @@ def _story_key(url: str) -> str:
     return f"{host}#{m.group(1)}" if m else host + path
 
 
+def _story_id(url: str) -> tuple[str, int] | None:
+    """(medio, id numérico) de la nota, o None si la URL no termina en id."""
+    parts = urllib.parse.urlsplit(url)
+    m = _STORY_ID_RE.search(parts.path.rstrip("/").lower())
+    return (parts.netloc.lower().replace("www.", ""), int(m.group(1))) if m else None
+
+
+def _slug_title(url: str) -> str:
+    """Titular aproximado de una nota a partir de su URL (el slug repite el titular)."""
+    slug = urllib.parse.urlsplit(url).path.rstrip("/").split("/")[-1]
+    return _STORY_ID_RE.sub("", slug.lower()).replace("-", " ")
+
+
+# Cuántos ids atrás se considera "reciente" para no repetir el mismo hecho con otra URL (~4 días:
+# El Tiempo publica ~260 notas al día y Portafolio ~65).
+HISTORY_EVENT_WINDOW = {"eltiempo.com": 1000, "portafolio.co": 260}
+# Notas que se intercambian con la web o el navegador (las más recientes de cada medio).
+HISTORY_SHARE_LIMIT = 3000
+
+
+def recent_history(urls, limit: int = HISTORY_SHARE_LIMIT) -> list:
+    """Las URLs más recientes del historial de cada medio (por id de nota), para enviarlas a la web o
+    al navegador sin que la lista crezca sin fin."""
+    by_host: dict = {}
+    for u in {u for u in urls or () if isinstance(u, str) and u.startswith("http")}:
+        host, sid = _story_id(u) or (urllib.parse.urlsplit(u).netloc.lower().replace("www.", ""), 0)
+        by_host.setdefault(host, []).append((sid, u))
+    out = []
+    for items in by_host.values():
+        items.sort(reverse=True)
+        out += [u for _, u in items[:limit]]
+    return sorted(out)
+
+
 def _norm_title(title: str) -> str:
     """Titular sin tildes, signos ni espacios repetidos, para comparar titulares idénticos."""
     plain = unicodedata.normalize("NFKD", str(title or "")).encode("ascii", "ignore").decode()
@@ -745,9 +779,40 @@ class SeenNotes:
         self.urls: set = set()      # se guardan en historial_urls.json
         self._keys: set = set()
         self._titles: dict = {}     # clave -> titular de las notas reservadas en esta corrida
+        self._hist: list = []       # (medio, id, titular del slug) de Flowcards de corridas anteriores
         for u in urls:
-            self.urls.add(u)
-            self._keys.add(_story_key(u))
+            self._add_history(u)
+
+    def _add_history(self, url: str) -> None:
+        if url in self.urls:
+            return
+        self.urls.add(url)
+        self._keys.add(_story_key(url))
+        info = _story_id(url)
+        if info:
+            self._hist.append((info[0], info[1], _slug_title(url)))
+
+    def merge(self, urls) -> int:
+        """Suma notas usadas en otra parte (la web o el .exe). Devuelve cuántas eran nuevas."""
+        with self._lock:
+            before = len(self.urls)
+            for u in urls or ():
+                if isinstance(u, str) and u.startswith("http"):
+                    self._add_history(u)
+            return len(self.urls) - before
+
+    def _recent_same_event(self, url: str, title: str) -> str | None:
+        """Titular del historial reciente (últimos días, por id de nota) que cuenta el mismo hecho."""
+        info = _story_id(url)
+        if not info:
+            return None
+        window = HISTORY_EVENT_WINDOW.get(info[0])
+        if not window:
+            return None
+        for host, sid, other in self._hist:
+            if host == info[0] and abs(info[1] - sid) <= window and _similar_titles(title, other):
+                return other
+        return None
 
     def __contains__(self, url: str) -> bool:
         with self._lock:
@@ -768,6 +833,13 @@ class SeenNotes:
             for other in self._titles.values():
                 if norm and (norm == _norm_title(other) or _similar_titles(title, other)):
                     return f"mismo hecho que «{other[:50]}»"
+            # Otra URL del mismo hecho ya salió en una Flowcard de los últimos días (actualizaciones,
+            # "minuto a minuto", la misma noticia reescrita): tampoco se repite.
+            previo = self._recent_same_event(url, title)
+            if previo:
+                self.urls.add(url)
+                self._keys.add(key)
+                return f"ya salió en una Flowcard reciente: «{previo[:50]}»"
             self.urls.add(url)
             self._keys.add(key)
             self._titles[key] = title
@@ -833,6 +905,70 @@ def marfeel_web_link() -> tuple[str, str]:
     load_dotenv_simple()
     url = (os.environ.get("FLOWCATS_WEB_URL") or MARFEEL_WEB_URL_DEFAULT).strip()
     return url, os.environ.get("MARFEEL_LINK_KEY", "").strip()
+
+
+def _on_render() -> bool:
+    return bool(os.environ.get("RENDER"))
+
+
+def pull_history_from_web() -> list:
+    """Notas que ya salieron en Flowcards desde la web (solo en el PC). Si la web no responde, nada."""
+    if _on_render():
+        return []
+    url, _ = marfeel_web_link()
+    try:
+        resp = requests.get(url.rstrip("/") + "/api/history", timeout=60)
+        if resp.status_code == 200:
+            urls = resp.json().get("urls") or []
+            return [u for u in urls if isinstance(u, str)]
+    except Exception:
+        pass
+    return []
+
+
+def push_history_to_web(urls) -> bool:
+    """Envía a la web las notas usadas en el .exe, así la web tampoco las repite (requiere la clave)."""
+    if _on_render():
+        return False
+    url, key = marfeel_web_link()
+    if not key:
+        return False
+    try:
+        resp = requests.post(url.rstrip("/") + "/api/history",
+                             json={"key": key, "urls": recent_history(urls)}, timeout=60)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def read_history_file(path: str) -> list:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [u for u in data if isinstance(u, str)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+_HISTORY_FILE_LOCK = threading.Lock()
+
+
+def merge_history_file(path: str, urls) -> list:
+    """Suma URLs al historial en disco sin perder las que otro proceso haya agregado. Devuelve el total."""
+    with _HISTORY_FILE_LOCK:
+        merged = sorted(set(read_history_file(path)) | {u for u in urls or () if isinstance(u, str)})
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=4)
+        return merged
+
+
+def history_file_path() -> str:
+    _, dist_dir = resolve_dirs()
+    path = os.path.join(dist_dir, "historial_urls.json")
+    legacy = os.path.join(os.path.dirname(dist_dir), "historial_urls.json")
+    if not os.path.exists(path) and os.path.exists(legacy):
+        return legacy
+    return path
 
 
 def save_env_value(name: str, value: str) -> str:
@@ -2194,7 +2330,7 @@ def export_to_excel(articles: list, output_path: str, book_name: str) -> None:
 # BLOQUE PRINCIPAL
 # ─────────────────────────────────────────────
 
-def run_scraper_selected(selected_sources=None, process_type: str = "both"):
+def run_scraper_selected(selected_sources=None, process_type: str = "both", extra_history=None):
     if not selected_sources:
         selected_sources = ["El Tiempo", "Portafolio"]
 
@@ -2234,19 +2370,17 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
     _, dist_dir = resolve_dirs()
     work_dir = os.path.dirname(dist_dir)
 
-    history_file = os.path.join(dist_dir, "historial_urls.json")
-    if not os.path.exists(history_file) and os.path.exists(os.path.join(work_dir, "historial_urls.json")):
-        history_file = os.path.join(work_dir, "historial_urls.json")
-
-    history_urls = []
-    if os.path.exists(history_file):
-        try:
-            with open(history_file, "r", encoding="utf-8") as f:
-                history_urls = json.load(f)
-        except Exception:
-            pass
+    history_file = history_file_path()
     # Un solo registro para toda la corrida: historial de Flowcards anteriores + lo que se elija ahora.
-    seen = SeenNotes(history_urls)
+    seen = SeenNotes(read_history_file(history_file))
+    if extra_history:
+        n = seen.merge(extra_history)
+        if n:
+            print(f"   Historial: {n} nota(s) ya usadas recordadas por este navegador.")
+    if run_flowcards and not _on_render():
+        n = seen.merge(pull_history_from_web())
+        if n:
+            print(f"   Historial: {n} nota(s) ya usadas en la web; no se repetirán.")
 
     # Marfeel: una sola lectura de Compass para Flowcards y Temas del Día.
     audiencia = load_compass_audience() if (run_flowcards or temas_media) else {}
@@ -2316,12 +2450,15 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
             print(f"\n[!] No se encontraron artículos aptos para Portafolio.")
 
     # El historial solo registra URLs usadas en Flowcards; Temas del Día no lo consume.
+    historial = []
     if run_flowcards:
         try:
-            with open(history_file, "w", encoding="utf-8") as f:
-                json.dump(sorted(seen.urls), f, indent=4)
+            historial = merge_history_file(history_file, seen.urls)
         except Exception as e:
             print(f"\n[!] No se pudo guardar el historial: {e}")
+            historial = sorted(seen.urls)
+        if push_history_to_web(historial):
+            print("   Historial enviado a la web: allí tampoco se repetirán estas notas.")
 
     # Temas del Día: ranking propio por medio, comparando TODAS las notas del día (8 puestos por medio).
     top_8 = []
@@ -2353,6 +2490,7 @@ def run_scraper_selected(selected_sources=None, process_type: str = "both"):
         "Portafolio": (p_articles if run_flowcards else temas_por_medio.get("Portafolio", [])) if run_portafolio else [],
         "top": top_8,
         "temas": {r["medio"]: r for r in rankings} if temas_media else {},
+        "historial": historial,
     }
 
 import threading
